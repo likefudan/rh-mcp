@@ -247,9 +247,27 @@ def test_an_approval_for_another_observation_is_refused(tmp_path: Path) -> None:
         )
 
 
-def test_the_committed_registry_is_empty_and_refuses_everything() -> None:
+def test_the_committed_registry_is_bound_to_the_site_and_holds_p256_keys() -> None:
+    registry = load_registry()
+    assert registry.rp_id == RP_ID
+    assert registry.origin == ORIGIN
+    assert registry.passkeys
+    for passkey in registry.passkeys:
+        key = subprocess.run(
+            ("openssl", "pkey", "-pubin", "-inform", "DER", "-noout", "-text"),
+            input=passkey.public_key_spki,
+            capture_output=True,
+            check=True,
+        ).stdout
+        assert b"P-256" in key or b"prime256v1" in key
+        assert "@" not in passkey.name, "the registry is public: no email addresses"
+
+
+def test_an_empty_registry_refuses_everything(tmp_path: Path) -> None:
+    path = tmp_path / "passkeys.json"
+    path.write_text(json.dumps({"rp_id": RP_ID, "origin": ORIGIN, "passkeys": []}))
     with pytest.raises(ReviewError, match="no reviewer passkey"):
-        load_registry()
+        load_registry(path)
 
 
 def test_cli_apply_writes_manifest_and_audit_record(tmp_path: Path) -> None:

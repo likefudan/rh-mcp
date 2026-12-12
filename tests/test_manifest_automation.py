@@ -749,3 +749,93 @@ def test_a_link_whose_release_never_happened_is_not_retained(tmp_path: Path) -> 
         assert base in existing, f"[{name}] base {base}"
         if name != "0.3.2":  # the pending release
             assert head in existing, f"[{name}] head {head}"
+
+
+# -- tool-set discovery and review routing ---------------------------------
+
+
+def _widen_allowed(candidate: dict[str, Any], name: str = "get_portfolio") -> dict[str, Any]:
+    tool = next(t for t in candidate["tools"] if t["provider_tool_name"] == name)
+    tool["input_schema"]["properties"]["include_everything"] = {"type": "boolean"}
+    return candidate
+
+
+def test_a_widened_allowed_tool_is_a_review_not_a_refresh() -> None:
+    """The 0.3.3 review's P2-2: a refresh carried `allowed` onto a widened write.
+
+    The same observation now leaves the auto-merge path entirely.
+    """
+    manifest_path = ROOT / "src/rh_mcp/manifests/read-manifest.json"
+    summary = classify_candidate(_widen_allowed(candidate_from_active()), manifest_path)
+    assert summary.state == "review_required"
+    assert summary.risky_moved_count == 1
+    assert "get_portfolio" not in json.dumps(summary.to_json_dict())
+
+
+def test_prepare_refresh_refuses_a_widened_allowed_tool(tmp_path: Path) -> None:
+    root = _minimal_refresh_repo(tmp_path)
+    candidate_path = write_json(
+        tmp_path / "candidate.json", _widen_allowed(candidate_from_active())
+    )
+    with pytest.raises(AutomationError, match="review_required"):
+        prepare_refresh(candidate_path, root, tmp_path / "report.md")
+
+
+def test_refresh_report_carries_a_structured_schema_diff(tmp_path: Path) -> None:
+    root = _minimal_refresh_repo(tmp_path)
+    candidate = candidate_from_active()
+    tool = next(t for t in candidate["tools"] if t["provider_tool_name"] == "get_portfolio")
+    tool["description"] += " reworded"
+    report = tmp_path / "report.md"
+    prepare_refresh(write_json(tmp_path / "candidate.json", candidate), root, report)
+    text = report.read_text()
+    assert "Structured schema diff" in text
+    assert "`get_portfolio` (allowed)" in text
+
+
+def test_review_required_leaves_a_private_classified_review(tmp_path: Path) -> None:
+    manifest_path = ROOT / "src/rh_mcp/manifests/read-manifest.json"
+    candidate = candidate_from_active()
+    candidate["tools"].append(
+        {
+            "provider_tool_name": "place_bond_order",
+            "description": "unreviewed",
+            "input_schema": {"type": "object", "properties": {"quantity": {"type": "number"}}},
+            "output_schema": None,
+            "annotations": {},
+        }
+    )
+    candidate_path = write_json(tmp_path / "candidate.json", candidate)
+    summary = classify_candidate(candidate, manifest_path)
+    review_dir = tmp_path / "pending-review"
+
+    destination = automation.write_private_review(
+        review_dir, candidate_path, candidate, manifest_path, summary
+    )
+
+    assert destination.parent == review_dir
+    assert destination.stat().st_mode & 0o777 == 0o700
+    for name in ("review.md", "candidate.json", "decisions.json"):
+        assert (destination / name).stat().st_mode & 0o777 == 0o600
+    assert "place_bond_order` — trading" in (destination / "review.md").read_text()
+    sheet = json.loads((destination / "decisions.json").read_text())
+    assert sheet["added"]["place_bond_order"]["disposition"] == "denied"
+
+    # A worksheet the owner has started is never overwritten by the next run.
+    sheet["added"]["place_bond_order"]["rationale"] = "half written"
+    (destination / "decisions.json").write_text(json.dumps(sheet))
+    automation.write_private_review(review_dir, candidate_path, candidate, manifest_path, summary)
+    assert "half written" in (destination / "decisions.json").read_text()
+
+
+def test_public_marker_counts_risky_moves_without_names(tmp_path: Path) -> None:
+    manifest_path = ROOT / "src/rh_mcp/manifests/read-manifest.json"
+    summary = classify_candidate(_widen_allowed(candidate_from_active()), manifest_path)
+    summary_path = tmp_path / "summary.json"
+    automation.write_summary(summary_path, summary)
+    marker = tmp_path / "marker.md"
+    automation.write_review_marker(summary_path, marker, "https://example.invalid/run")
+    text = marker.read_text()
+    assert "widened or turned order/write-shaped: 1" in text
+    assert "pending-review/" in text
+    assert "get_portfolio" not in text

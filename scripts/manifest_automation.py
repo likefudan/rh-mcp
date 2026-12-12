@@ -33,6 +33,7 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from refresh_manifest import RefusedError, refresh  # noqa: E402
+from tool_review import diff_surface, render_report  # noqa: E402
 
 from rh_mcp.canonical import tool_metadata_digest, tool_schema_digest  # noqa: E402
 from rh_mcp.manifest import (  # noqa: E402
@@ -50,6 +51,7 @@ from rh_mcp.manifest import (  # noqa: E402
 _CLI_CONFIGURATION_ERROR = 3
 
 DEFAULT_DIAGNOSTIC_LOG = Path.home() / "Library/Logs/rh-mcp/manifest-refresh-last-error.log"
+DEFAULT_REVIEW_DIR = Path.home() / "Library/Application Support/rh-mcp/pending-review"
 DISCOVERY_RETRY_DELAYS = (5.0, 15.0)
 MAX_DIAGNOSTIC_BYTES = 65_536
 
@@ -75,6 +77,10 @@ class DriftSummary:
     moved: tuple[str, ...] = ()
     added_count: int = 0
     removed_count: int = 0
+    # Already-allowed tools whose schema widened or gained an order/destructive
+    # shape. A same-set refresh would carry `allowed` onto them in silence —
+    # the 0.3.3 review's P2-2 — so they turn the run into a review.
+    risky_moved_count: int = 0
 
     def to_json_dict(self) -> dict[str, Any]:
         document: dict[str, Any] = {
@@ -86,6 +92,7 @@ class DriftSummary:
             "moved_count": len(self.moved),
             "added_count": self.added_count,
             "removed_count": self.removed_count,
+            "risky_moved_count": self.risky_moved_count,
         }
         # A changed-set observation is unreviewed provider data.  Do not put new
         # names in Actions output, logs, or the public draft marker.
@@ -178,6 +185,17 @@ def classify_candidate(candidate: dict[str, Any], manifest_path: Path) -> DriftS
             observed_tool_count=len(observed),
             added_count=len(added),
             removed_count=len(removed),
+        )
+
+    risky = [c.name for c in diff_surface(candidate, manifest_path).of("changed") if c.risk]
+    if risky:
+        return DriftSummary(
+            state="review_required",
+            stable_candidate_sha256=fingerprint,
+            provider_surface_digest=surface_digest,
+            prior_tool_count=len(prior),
+            observed_tool_count=len(observed),
+            risky_moved_count=len(risky),
         )
 
     moved = tuple(
@@ -364,6 +382,45 @@ def seal_candidate(candidate: Path, destination: Path, certificate: Path) -> Non
     candidate.unlink()
 
 
+def _surface_short(summary: DriftSummary) -> str:
+    return summary.provider_surface_digest.split(":", 1)[1][:16]
+
+
+def write_private_review(
+    review_dir: Path,
+    candidate_path: Path,
+    candidate: dict[str, Any],
+    manifest_path: Path,
+    summary: DriftSummary,
+) -> Path:
+    """Leave the reviewer a readable diff on the credential-bearing Mac.
+
+    The public Draft PR may not name unreviewed tools, which used to mean the
+    owner learned *that* the surface changed and then had to rediscover *what*
+    by hand. The plaintext observation is already on this machine; this writes
+    the classified report, the candidate and a decision worksheet next to each
+    other, owner-only, in a directory named by the same surface prefix as the
+    Draft PR's branch. Nothing here leaves the machine.
+    """
+    from tool_review import build_worksheet  # local: keeps the probe import light
+
+    destination = review_dir / _surface_short(summary)
+    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if destination.is_symlink():
+        raise AutomationError(f"refusing to write through symlink: {destination}")
+    destination.chmod(0o700)
+    diff = diff_surface(candidate, manifest_path)
+    _private_write(destination / "review.md", render_report(diff, candidate))
+    _private_write(destination / "candidate.json", candidate_path.read_text(encoding="utf-8"))
+    worksheet = destination / "decisions.json"
+    if not worksheet.exists():  # never overwrite a worksheet a human has started
+        _private_write(
+            worksheet,
+            json.dumps(build_worksheet(diff, candidate), indent=2, ensure_ascii=False) + "\n",
+        )
+    return destination
+
+
 def probe(
     *,
     manifest_path: Path,
@@ -373,6 +430,7 @@ def probe(
     certificate: Path,
     diagnostic_log: Path = DEFAULT_DIAGNOSTIC_LOG,
     retry_delays: Sequence[float] = DISCOVERY_RETRY_DELAYS,
+    review_dir: Path | None = None,
 ) -> DriftSummary:
     previous = load_manifest_file(manifest_path)
     output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -398,6 +456,8 @@ def probe(
     candidate = require_stable_candidates(first, stable)
     summary = classify_candidate(candidate, manifest_path)
     write_summary(output_dir / "summary.json", summary)
+    if summary.state == "review_required" and review_dir is not None:
+        write_private_review(review_dir, stable, candidate, manifest_path, summary)
     first.unlink()
     seal_candidate(stable, output_dir / "candidate.cms", certificate)
     return summary
@@ -571,6 +631,11 @@ def _comparison_base(repo_root: Path, old_version: str) -> str:
     return f"v{old_version}"
 
 
+def _changed_section(report: str) -> str:
+    marker = "## Changed tools"
+    return report[report.index(marker) :].strip() if marker in report else "(none)"
+
+
 def prepare_refresh(candidate_path: Path, repo_root: Path, report_path: Path) -> str:
     manifest_path = repo_root / "src/rh_mcp/manifests/read-manifest.json"
     previous = load_manifest_file(manifest_path)
@@ -578,6 +643,7 @@ def prepare_refresh(candidate_path: Path, repo_root: Path, report_path: Path) ->
     summary = classify_candidate(candidate, manifest_path)
     if summary.state != "refresh":
         raise AutomationError(f"candidate is {summary.state}, not a same-set refresh")
+    refresh_diff = diff_surface(candidate, manifest_path)
 
     # Resolved here, before a single file is written. It used to run at the
     # end, next to the link it feeds, so a shallow checkout raised only after
@@ -698,6 +764,15 @@ same tagged artifact."""
 Review the committed provider-schema diff. In particular, confirm that no
 already-allowed tool gained a write or trading-shaped operation. The bot cannot
 merge this PR; owner approval and all required checks remain mandatory.
+
+No allowed tool's input widened, gained an order-ticket argument, lost
+`readOnlyHint` or gained `destructiveHint`: any of those would have routed this
+observation to a human review instead of a refresh.
+
+<details><summary>Structured schema diff (already-reviewed tools only)</summary>
+
+{_changed_section(render_report(refresh_diff, candidate))}
+</details>
 """
     report_path.write_text(report, encoding="utf-8")
     return new_version
@@ -707,6 +782,8 @@ def write_review_marker(summary_path: Path, destination: Path, run_url: str) -> 
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     if summary.get("state") != "review_required":
         raise AutomationError("a review marker is only valid for a changed tool set")
+    risky = summary.get("risky_moved_count", 0)
+    short = str(summary["provider_surface_digest"]).split(":", 1)[1][:16]
     body = f"""# Provider tool-set review required
 
 This Draft PR records a stable provider observation without publishing the
@@ -716,14 +793,24 @@ unreviewed tool names or schemas.
 - Observed tool count: {summary["observed_tool_count"]}
 - Appeared: {summary["added_count"]}
 - Disappeared: {summary["removed_count"]}
+- Allowed tools widened or turned order/write-shaped: {risky}
 - Candidate SHA-256: `{summary["stable_candidate_sha256"]}`
 - Provider surface digest: `{summary["provider_surface_digest"]}`
 - Encrypted Actions run: {run_url}
 
-Re-run `rh-mcp admin discover` locally, confirm its candidate hash against the
-run, review every new or removed capability, and author `capability`,
-`disposition`, `mutates` and `rationale` decisions. This PR intentionally
-cannot auto-merge or auto-release.
+The probe Mac holds a private, classified review for this observation in
+`~/Library/Application Support/rh-mcp/pending-review/{short}/`:
+`review.md` (diff, suggested category and risk flags per tool), the plaintext
+`candidate.json`, and a `decisions.json` worksheet. Every suggestion is
+`denied`; trading-shaped tools cannot be allowed. To finish:
+
+```
+uv run python scripts/tool_review.py apply candidate.json decisions.json --reviewer "<name>"
+```
+
+Or re-run `rh-mcp admin discover` locally and confirm its candidate hash
+against this record first. This PR intentionally cannot auto-merge or
+auto-release.
 """
     destination.parent.mkdir(parents=True, exist_ok=True)
     destination.write_text(body, encoding="utf-8")
@@ -753,6 +840,7 @@ def main(argv: list[str] | None = None) -> int:
     probe_parser.add_argument("--settle-seconds", type=float, default=60.0)
     probe_parser.add_argument("--github-output", type=Path)
     probe_parser.add_argument("--diagnostic-log", type=Path, default=DEFAULT_DIAGNOSTIC_LOG)
+    probe_parser.add_argument("--review-dir", type=Path, default=DEFAULT_REVIEW_DIR)
     probe_parser.add_argument(
         "--certificate",
         type=Path,
@@ -784,11 +872,13 @@ def main(argv: list[str] | None = None) -> int:
                 command=(str(executable), "admin", "discover"),
                 certificate=args.certificate,
                 diagnostic_log=args.diagnostic_log,
+                review_dir=args.review_dir,
             )
             print(
                 f"stable discovery: {summary.state}; prior={summary.prior_tool_count}; "
                 f"observed={summary.observed_tool_count}; moved={len(summary.moved)}; "
-                f"added={summary.added_count}; removed={summary.removed_count}"
+                f"added={summary.added_count}; removed={summary.removed_count}; "
+                f"risky_moved={summary.risky_moved_count}"
             )
             if args.github_output is not None:
                 _write_github_output(args.github_output, summary)

@@ -1,5 +1,12 @@
 {
   "rp_id": "trading.llmat.dev",
   "origin": "https://trading.llmat.dev",
-  "passkeys": []
+  "passkeys": [
+    {
+      "credential_id": "i4jgUfsfTMgTld3ilCrEUfpkCVk",
+      "name": "likefudan",
+      "public_key_spki": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAExp8ehlXRrTkAnym2jVCUQ/8qZqphNxhgF7ZsM0NSn673/WZYOa6flSEWQ/TW7f6LwV0ZhJMmHTLBQWZL7/FZRg==",
+      "registered_at": "2026-12-12T12:13:03.485Z"
+    }
+  ]
 }

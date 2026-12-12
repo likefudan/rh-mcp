@@ -421,6 +421,41 @@ def write_private_review(
     return destination
 
 
+def _site_origin(site_url: str) -> str:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(site_url)
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _github_oidc_token(audience: str, open_url: Any) -> str | None:
+    """A GitHub Actions OIDC token for ``audience``, or None outside Actions.
+
+    Present only when the job has ``id-token: write``. The token is a signed,
+    ten-minute statement of which repository, workflow and ref is running.
+    """
+    import urllib.parse
+    import urllib.request
+
+    url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+    bearer = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if not url or not bearer:
+        return None
+    request = urllib.request.Request(
+        url + ("&" if "?" in url else "?") + "audience=" + urllib.parse.quote(audience, safe=""),
+        headers={"Authorization": f"Bearer {bearer}", "Accept": "application/json"},
+    )
+    try:
+        with open_url(request, timeout=30) as response:
+            value = json.loads(response.read()).get("value")
+    except Exception as exc:  # noqa: BLE001 - reported by class only
+        reason = type(exc).__name__
+        raise AutomationError(f"could not obtain a GitHub OIDC token ({reason})") from None
+    if not isinstance(value, str) or value.count(".") != 2:
+        raise AutomationError("GitHub returned no OIDC token")
+    return value
+
+
 DEFAULT_UPLOAD_TOKEN = Path.home() / "Library/Application Support/rh-mcp/review-upload-token"
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
 
@@ -436,11 +471,14 @@ def upload_review(
 ) -> str:
     """Send the private review to the web review site, over HTTPS only.
 
-    The token lives on this Mac (0600), not in GitHub: the credential-bearing
-    job still receives no repository secret. It can only *add* a pending
-    review; it cannot approve, read approvals, or reach GitHub. The candidate
-    travels with the bundle because the approval workflow needs it after the
-    one-day encrypted Actions artifact has expired.
+    Inside GitHub Actions the job proves itself with a short-lived OIDC token
+    minted for the site (the site accepts it only from manifest-refresh.yml on
+    main, on a self-hosted runner), so nothing has to be copied to this Mac.
+    Outside Actions, or as a fallback, a token file on this Mac (0600) is used;
+    either way the credential-bearing job still receives no repository secret.
+    It can only *add* a pending review; it cannot approve, read approvals, or
+    reach GitHub. The candidate travels with the bundle because the approval
+    workflow needs it after the one-day encrypted Actions artifact has expired.
     """
     import urllib.request
 
@@ -450,11 +488,14 @@ def upload_review(
         raise AutomationError("the review site must be an https:// URL")
     if not re.fullmatch(r"[0-9a-f]{16}", surface_short):
         raise AutomationError("surface id must be 16 lowercase hex characters")
-    if token_path.is_symlink() or not token_path.is_file():
-        raise AutomationError(f"no review upload token at {token_path}")
-    if token_path.stat().st_mode & 0o077:
-        raise AutomationError(f"{token_path} must be readable by its owner only (chmod 600)")
-    token = token_path.read_text(encoding="utf-8").strip()
+    open_url = opener or urllib.request.urlopen
+    token = _github_oidc_token(_site_origin(site_url), open_url)
+    if token is None:
+        if token_path.is_symlink() or not token_path.is_file():
+            raise AutomationError(f"no review upload token at {token_path}")
+        if token_path.stat().st_mode & 0o077:
+            raise AutomationError(f"{token_path} must be readable by its owner only (chmod 600)")
+        token = token_path.read_text(encoding="utf-8").strip()
     candidate_path = review_dir / surface_short / "candidate.json"
     candidate = _load_candidate(candidate_path)
     from tool_review import diff_surface as _diff
@@ -475,7 +516,6 @@ def upload_review(
         method="POST",
         headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
     )
-    open_url = opener or urllib.request.urlopen
     try:
         with open_url(request, timeout=30) as response:
             status = getattr(response, "status", 200)

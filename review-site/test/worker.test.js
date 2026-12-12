@@ -117,3 +117,50 @@ test("the upload token cannot read or approve", async () => {
   const ci = await handle(req(`/api/ci/reviews/${ID}/approval`, { headers: { Authorization: "Bearer upload-secret" } }), env, deps);
   assert.equal(ci.status, 401);
 });
+
+async function githubOidcToken(claims = {}) {
+  const pair = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true, ["sign", "verify"],
+  );
+  const jwk = { ...(await crypto.subtle.exportKey("jwk", pair.publicKey)), kid: "gh1" };
+  const enc = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const head = enc({ alg: "RS256", kid: "gh1" });
+  const body = enc({
+    iss: "https://token.actions.githubusercontent.com",
+    aud: ORIGIN,
+    repository: "likefudan/rh-mcp",
+    ref: "refs/heads/main",
+    event_name: "workflow_dispatch",
+    job_workflow_ref: "likefudan/rh-mcp/.github/workflows/manifest-refresh.yml@refs/heads/main",
+    runner_environment: "self-hosted",
+    exp: Math.floor(Date.now() / 1000) + 300,
+    ...claims,
+  });
+  const sig = Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, new TextEncoder().encode(`${head}.${body}`))).toString("base64url");
+  return { token: `${head}.${body}.${sig}`, certs: { keys: [jwk] } };
+}
+
+test("GitHub OIDC replaces the shared tokens, for the named workflow on main only", async () => {
+  const { env, deps } = await setup();
+  delete env.UPLOAD_TOKEN;
+  delete env.CI_TOKEN;
+  env.GITHUB_REPO = "likefudan/rh-mcp";
+  const upload = (token) => handle(req("/api/upload", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: { review_id: ID, bundle: bundle(), candidate: { candidate: true } } }), env, deps);
+  const use = async (claims) => { const t = await githubOidcToken(claims); deps.fetchCerts = async () => t.certs; return t.token; };
+
+  assert.equal((await upload(await use({ runner_environment: "github-hosted" }))).status, 401, "must be the probe Mac");
+  assert.equal((await upload(await use({ ref: "refs/heads/feature" }))).status, 401, "must be main");
+  assert.equal((await upload(await use({ repository: "someone/rh-mcp" }))).status, 401, "must be this repo");
+  assert.equal((await upload(await use({ aud: "https://other.example" }))).status, 401, "must be for this site");
+  assert.equal((await upload(await use({ job_workflow_ref: "likefudan/rh-mcp/.github/workflows/other.yml@refs/heads/main" }))).status, 401);
+  assert.equal((await upload(await use({ exp: 1 }))).status, 401, "expired");
+  assert.equal((await upload(await use({}))).status, 201);
+
+  const ci = (token) => handle(req(`/api/ci/reviews/${ID}/candidate`, { headers: { Authorization: `Bearer ${token}` } }), env, deps);
+  assert.equal((await ci(await use({}))).status, 401, "the upload workflow cannot read");
+  const applyRef = "likefudan/rh-mcp/.github/workflows/manifest-review-apply.yml@refs/heads/main";
+  assert.equal((await ci(await use({ job_workflow_ref: applyRef, runner_environment: "github-hosted" }))).status, 200);
+  const reviewer = await handle(req("/api/reviews", { headers: { Authorization: `Bearer ${await use({ job_workflow_ref: applyRef })}` } }), env, deps);
+  assert.equal(reviewer.status, 403, "an Actions token is not a reviewer");
+});

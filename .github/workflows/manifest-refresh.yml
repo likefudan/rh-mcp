@@ -40,6 +40,13 @@ jobs:
   discover:
     runs-on: [self-hosted, macOS, ARM64, rh-mcp-probe]
     timeout-minutes: 20
+    # id-token lets this job prove to the review site that it is this
+    # workflow on main on a self-hosted runner. It is not a secret and grants
+    # nothing on GitHub.
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
     outputs:
       state: ${{ steps.probe.outputs.state }}
       surface_short: ${{ steps.probe.outputs.surface_short }}
@@ -70,14 +77,14 @@ jobs:
           --settle-seconds 60
           --github-output "$GITHUB_OUTPUT"
 
-      # The web review site, when configured. The token is a file on this Mac,
-      # never a GitHub secret, so this job still receives none. A failed upload
-      # does not stop the Draft PR: the private review on disk remains.
+      # The web review site. The job proves itself with a GitHub OIDC token,
+      # so it still receives no repository secret. A failed upload does not
+      # stop the Draft PR: the private review on disk remains.
       - name: Send the classified review to the web review site
-        if: steps.probe.outputs.state == 'review_required' && vars.RH_MCP_REVIEW_SITE_URL != ''
+        if: steps.probe.outputs.state == 'review_required'
         continue-on-error: true
         env:
-          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL }}
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
           SURFACE_SHORT: ${{ steps.probe.outputs.surface_short }}
         run: >-
           uv run python scripts/manifest_automation.py upload-review

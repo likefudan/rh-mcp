@@ -296,6 +296,50 @@ def _write_outputs(
     )
 
 
+def _reseal_permission_release(
+    previous_text: str,
+    manifest_path: Path,
+    document: Mapping[str, Any],
+    approval: Mapping[str, Any],
+) -> None:
+    """Carry a signed permission change into a release-shaped commit."""
+    import manifest_automation
+    import reseal_pins
+
+    reseal_pins.reseal_test_pins(
+        REPO_ROOT / "tests/test_manifest.py",
+        previous_text,
+        manifest_path.read_text(encoding="utf-8"),
+    )
+    signed = approval["signed"]
+    previous_digest = json.loads(previous_text)[FULL_MANIFEST_DIGEST_FIELD]
+
+    def entry(old_version: str, new_version: str) -> str:
+        lines = "\n".join(
+            f"- `{name}` → {change['disposition']}: {str(change['rationale']).strip()}"
+            for name, change in sorted(signed["changes"].items())
+        )
+        return (
+            f"## [{new_version}] — {str(document['reviewer']['reviewed_at'])[:10]}\n\n"
+            "### Manifest\n\n"
+            f"#### `{document['manifest_version']}` — passkey-signed permission change\n\n"
+            f"```\n{document[FULL_MANIFEST_DIGEST_FIELD]}\n```\n\n"
+            f"Only `disposition` moved, by web review `{signed['change_id']}` "
+            f"(`manifest-reviews/perm-{signed['change_id']}.md`), relative to "
+            f"`{old_version}`:\n\n{lines}\n"
+        )
+
+    manifest_automation.reseal_release_files(
+        REPO_ROOT,
+        previous_digest,
+        document,
+        entry,
+        manifest_automation._comparison_base(
+            REPO_ROOT, manifest_automation._read_version(REPO_ROOT / "pyproject.toml")
+        ),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="review_approval")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -315,6 +359,11 @@ def main(argv: list[str] | None = None) -> int:
     perm.add_argument("--manifest", type=Path, default=PACKAGED_MANIFEST_PATH)
     perm.add_argument("--passkeys", type=Path, default=PASSKEYS_PATH)
     perm.add_argument("--record-dir", type=Path, required=True)
+    perm.add_argument(
+        "--reseal",
+        action="store_true",
+        help="also re-pin tests, bump the patch version and write the changelog",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -327,11 +376,32 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "apply-permissions":
             document, passkey = apply_permission_approval(approval, args.manifest, registry)
             summary = summarize_apply(args.manifest, document)
+            if args.reseal:
+                summary = [line for line in summary if not line.startswith(("Next:", "README,"))]
+                summary.append(
+                    "Release files (test pins, README/DESIGN, CHANGELOG, patch version) "
+                    "are resealed in the same commit."
+                )
             change_id = str(approval["signed"]["change_id"])
             if not (len(change_id) == 16 and all(c in "0123456789abcdef" for c in change_id)):
                 raise ReviewError("change id must be 16 lowercase hex characters")
             record = render_permission_record(approval, passkey, document, summary)
+            previous_text = args.manifest.read_text(encoding="utf-8")
             _write_outputs(args, document, f"perm-{change_id}", record, approval)
+            if args.reseal:
+                try:
+                    _reseal_permission_release(previous_text, args.manifest, document, approval)
+                except Exception as exc:  # noqa: BLE001 - the PR still records the decision
+                    note = (
+                        "\n> **Not re-pinned automatically:** "
+                        f"{type(exc).__name__}: {exc}. Update `tests/test_manifest.py`, the "
+                        "version and the changelog by hand before merging.\n"
+                    )
+                    record_path = args.record_dir / f"perm-{change_id}.md"
+                    record_path.write_text(
+                        record_path.read_text(encoding="utf-8") + note, encoding="utf-8"
+                    )
+                    print(f"::warning::automatic re-pin failed: {exc}", file=sys.stderr)
             print("\n".join(summary))
             return 0
         candidate = load_candidate(args.candidate)

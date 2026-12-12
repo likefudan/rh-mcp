@@ -153,13 +153,19 @@ def test_unchanged_surface_has_nothing_to_review() -> None:
 def test_added_removed_and_widened_allowed_are_all_found() -> None:
     candidate = _with(_tool("place_bond_order", {"quantity": {"type": "number"}}))
     candidate["tools"] = [t for t in candidate["tools"] if t["provider_tool_name"] != "get_scans"]
-    quotes = next(t for t in candidate["tools"] if t["provider_tool_name"] == "get_equity_quotes")
-    quotes["input_schema"]["properties"]["account_number"] = {"type": "string"}
+    # Whichever read is open today: the web console can open and close tools.
+    read = next(
+        e.provider_tool_name
+        for e in load_active_manifest().entries
+        if e.read_allowed and not e.mutates and e.provider_tool_name != "get_scans"
+    )
+    quotes = next(t for t in candidate["tools"] if t["provider_tool_name"] == read)
+    quotes["input_schema"].setdefault("properties", {})["account_number_x"] = {"type": "string"}
     diff = diff_surface(candidate, MANIFEST)
     assert [c.name for c in diff.of("added")] == ["place_bond_order"]
     assert [c.name for c in diff.of("removed")] == ["get_scans"]
     (changed,) = diff.of("changed")
-    assert changed.name == "get_equity_quotes"
+    assert changed.name == read
     assert changed.risk and changed.risk[0].startswith("ALLOWED_INPUT_WIDENED")
     report = render_report(diff, candidate)
     assert "place_bond_order` — trading" in report

@@ -1133,6 +1133,14 @@ if __name__ == "__main__":  # pragma: no cover
 PERMISSION_CHANGE_KIND = "permission_change"
 
 
+# Tools a review decided must share one disposition (tests/test_manifest.py
+# pins each pair together). A change that would split one is refused here,
+# rather than as a red release PR later. Mirrored in review-site/src/lib.js.
+PAIRED_TOOLS: tuple[tuple[str, str], ...] = (
+    ("get_limited_margin_upgrade_info", "get_option_level_upgrade_info"),
+)
+
+
 def validate_permission_change(manifest_path: Path, signed: Mapping[str, Any]) -> list[str]:
     """Problems with a signed permission change, or an empty list."""
     problems: list[str] = []
@@ -1194,6 +1202,17 @@ def validate_permission_change(manifest_path: Path, signed: Mapping[str, Any]) -
                     f"{prefix}: a write-shaped tool is recorded with mutates=false",
                     problems,
                 )
+    after: dict[str, Any] = {n: e.disposition for n, e in by_capability.items()}
+    for capability, change in changes.items():
+        if capability in after and isinstance(change, Mapping):
+            after[capability] = change.get("disposition")
+    for first, second in PAIRED_TOOLS:
+        if first in after and second in after:
+            _require(
+                after[first] == after[second],
+                f"{first} and {second} are reviewed as a pair: change both together",
+                problems,
+            )
     return problems
 
 
@@ -1210,7 +1229,7 @@ def apply_permission_change(
         raise ReviewError("permission change refused:\n  " + "\n  ".join(problems))
     if not reviewer.strip():
         raise ReviewError("a reviewer name is required")
-    document = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    document: dict[str, Any] = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
     when = reviewed_at or datetime.now(UTC).isoformat()
     changes = signed["changes"]
     for entry in document["entries"]:

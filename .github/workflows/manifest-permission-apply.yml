@@ -5,8 +5,11 @@ run-name: Apply permission change ${{ inputs.change_id }}
 # change to which already-reviewed tools are allowed, with a passkey. Only
 # `disposition` can change; allowing a tool is held to the new-tool rules. Nothing here trusts the site: the approval is fetched, the signature is verified against the public keys
 # committed in `.github/reviewer-passkeys.json`, and `tool_review.py` rules
-# run again before a manifest is written. The result is an ordinary PR; branch
-# protection still requires the owner's approval to merge it.
+# run again before a manifest is written. `--reseal` then updates everything a
+# release pins (test digest and tables, README/DESIGN markers, CHANGELOG,
+# patch version), so the PR has the same shape as an hourly refresh and, once
+# merged, `auto-release.yml` tags and publishes it. Branch protection decides
+# whether merging needs the owner's GitHub approval.
 on:
   workflow_dispatch:
     inputs:
@@ -47,6 +50,7 @@ jobs:
         with:
           token: ${{ steps.app.outputs.token }}
           persist-credentials: true
+          fetch-depth: 0  # the changelog compares against the last release tag
 
       - uses: astral-sh/setup-uv@v7
         with:
@@ -75,14 +79,16 @@ jobs:
           uv run python scripts/review_approval.py apply-permissions
           --approval "$RUNNER_TEMP/change/approval.json"
           --record-dir manifest-reviews
+          --reseal
 
-      - name: Open the manifest PR for the owner's approval
+      - name: Open the manifest PR
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           CHANGE_ID: ${{ inputs.change_id }}
         run: |
-          branch="automation/web-permissions-$CHANGE_ID"
+          # automation/manifest-* is what auto-release.yml releases.
+          branch="automation/manifest-web-permissions-$CHANGE_ID"
           if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
             echo "A branch already records this change."
             exit 0
@@ -91,7 +97,8 @@ jobs:
           git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git add src/rh_mcp/manifests/read-manifest.json "manifest-reviews/perm-$CHANGE_ID.md" \
-            "manifest-reviews/perm-$CHANGE_ID.approval.json"
+            "manifest-reviews/perm-$CHANGE_ID.approval.json" \
+            CHANGELOG.md DESIGN.md README.md pyproject.toml tests/test_manifest.py uv.lock
           git diff --cached --check
           git commit -m "Apply passkey-signed permission change $CHANGE_ID"
           git push origin "HEAD:refs/heads/$branch"

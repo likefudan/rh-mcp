@@ -293,6 +293,9 @@ export function gatewaySummary(manifest) {
 }
 
 // Mirrors `tool_review.validate_permission_change`, which is the authority.
+// Mirrors PAIRED_TOOLS in scripts/tool_review.py.
+export const PAIRED_TOOLS = [["get_limited_margin_upgrade_info", "get_option_level_upgrade_info"]];
+
 export function validatePermissionChange(summary, signed) {
   const problems = [];
   const need = (ok, message) => ok || problems.push(message);
@@ -310,6 +313,10 @@ export function validatePermissionChange(summary, signed) {
     need((change?.disposition === "allowed") !== tool.allowed, `${at}: the tool is already ${tool.allowed ? "allowed" : "denied"}`);
     need(typeof change?.rationale === "string" && change.rationale.trim().length >= MIN_RATIONALE, `${at}: write a rationale (at least ${MIN_RATIONALE} characters)`);
     if (change?.disposition === "allowed") need(!tool.locked, `${at}: trading-shaped tools cannot be allowed`);
+  }
+  const allowedAfter = (name) => (name in changes ? changes[name]?.disposition === "allowed" : byName.get(name)?.allowed);
+  for (const [a, b] of PAIRED_TOOLS) {
+    if (byName.has(a) && byName.has(b)) need(allowedAfter(a) === allowedAfter(b), `${a} and ${b} are reviewed as a pair: change both together`);
   }
   return problems;
 }

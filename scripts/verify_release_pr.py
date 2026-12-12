@@ -17,6 +17,9 @@ ALLOWED_PATHS = {
     "uv.lock",
 }
 REQUIRED_PATHS = ALLOWED_PATHS
+# A passkey-signed web review or permission change also commits its record.
+# Records are evidence only: nothing imports them.
+OPTIONAL_PATH = re.compile(r"manifest-reviews/[A-Za-z0-9][A-Za-z0-9._-]*\.(md|json)")
 
 
 def _git(*args: str) -> str:
@@ -33,7 +36,7 @@ def _version_at(ref: str) -> str:
 
 def verify(base: str, head: str) -> str:
     changed = set(filter(None, _git("diff", "--name-only", base, head).splitlines()))
-    unexpected = changed - ALLOWED_PATHS
+    unexpected = {path for path in changed - ALLOWED_PATHS if OPTIONAL_PATH.fullmatch(path) is None}
     missing = REQUIRED_PATHS - changed
     if unexpected:
         raise RuntimeError(f"automatic release PR changed unexpected paths: {sorted(unexpected)}")

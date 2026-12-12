@@ -20,6 +20,7 @@ import {
   validateDecisions,
   verifyAccessJwt,
   verifyAssertion,
+  verifyGithubOidc,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
@@ -85,8 +86,33 @@ async function requireReviewer(request, env, deps) {
   });
 }
 
-async function handleUpload(request, env) {
-  if (!bearer(request, env.UPLOAD_TOKEN)) return fail(401, "unauthorized");
+// A GitHub Actions job proves itself with an OIDC token for this site, minted
+// for one named workflow on main. The optional shared tokens still work, for
+// a setup that cannot use OIDC.
+async function githubJob(request, env, deps, workflow, selfHosted) {
+  const header = request.headers.get("Authorization") || "";
+  if (!header.startsWith("Bearer ")) return false;
+  try {
+    await verifyGithubOidc(header.slice(7), {
+      audience: env.ORIGIN,
+      repository: env.GITHUB_REPO,
+      workflow,
+      selfHosted,
+      fetchCerts: deps.fetchCerts,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const UPLOAD_WORKFLOW = "manifest-refresh.yml";
+const APPLY_WORKFLOW = "manifest-review-apply.yml";
+
+async function handleUpload(request, env, deps) {
+  if (!bearer(request, env.UPLOAD_TOKEN) && !(await githubJob(request, env, deps, UPLOAD_WORKFLOW, true))) {
+    return fail(401, "unauthorized");
+  }
   let body;
   try {
     body = await readJson(request, MAX_UPLOAD);
@@ -214,11 +240,13 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
   const path = url.pathname;
   const method = request.method;
 
-  if (method === "POST" && path === "/api/upload") return handleUpload(request, env);
+  if (method === "POST" && path === "/api/upload") return handleUpload(request, env, deps);
 
   const ci = path.match(/^\/api\/ci\/reviews\/([0-9a-f]{16})\/(approval|candidate)$/);
   if (ci && method === "GET") {
-    if (!bearer(request, env.CI_TOKEN)) return fail(401, "unauthorized");
+    if (!bearer(request, env.CI_TOKEN) && !(await githubJob(request, env, deps, APPLY_WORKFLOW, false))) {
+      return fail(401, "unauthorized");
+    }
     const value = await getJson(env, `reviews/${ci[1]}/${ci[2]}.json`);
     return value ? json(value) : fail(404, "not found");
   }

@@ -202,3 +202,37 @@ export async function verifyAccessJwt(token, { teamDomain, audience, allowedEmai
   if (!allowedEmails.includes(email)) throw new Error("this account may not review");
   return email;
 }
+
+// GitHub Actions OIDC: a job asks GitHub for a short-lived RS256 token that
+// names the repository, the exact workflow file and the ref it runs from.
+// The site trusts a job only by those claims, so no shared secret has to be
+// copied between the Mac, GitHub and Cloudflare.
+export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+
+export async function verifyGithubOidc(token, { audience, repository, workflow, selfHosted = false, fetchCerts }) {
+  if (!token) throw new Error("no GitHub token");
+  const [h, p, s] = token.split(".");
+  if (!h || !p || !s) throw new Error("malformed GitHub token");
+  const header = JSON.parse(new TextDecoder().decode(b64urlDecode(h)));
+  const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(p)));
+  if (header.alg !== "RS256") throw new Error("unexpected GitHub token algorithm");
+  const certs = await fetchCerts(`${GITHUB_OIDC_ISSUER}/.well-known/jwks`);
+  const jwk = certs.keys.find((k) => k.kid === header.kid);
+  if (!jwk) throw new Error("unknown GitHub signing key");
+  const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, n: jwk.n, e: jwk.e }, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlDecode(s), new TextEncoder().encode(`${h}.${p}`));
+  if (!ok) throw new Error("GitHub token signature invalid");
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp < now) throw new Error("GitHub token expired");
+  if (typeof payload.nbf === "number" && payload.nbf > now + 60) throw new Error("GitHub token not yet valid");
+  if (payload.iss !== GITHUB_OIDC_ISSUER) throw new Error("GitHub token issuer mismatch");
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!aud.includes(audience)) throw new Error("GitHub token audience mismatch");
+  if (payload.repository !== repository) throw new Error("GitHub token is for another repository");
+  if (payload.ref !== "refs/heads/main") throw new Error("GitHub token is not from main");
+  if (payload.event_name !== "workflow_dispatch") throw new Error("GitHub token is not from a dispatched run");
+  const expected = `${repository}/.github/workflows/${workflow}@refs/heads/main`;
+  if (payload.job_workflow_ref !== expected) throw new Error("GitHub token is from another workflow");
+  if (selfHosted && payload.runner_environment !== "self-hosted") throw new Error("GitHub token is not from the probe Mac");
+  return payload;
+}

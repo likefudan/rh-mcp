@@ -895,3 +895,75 @@ def test_upload_review_sends_bundle_and_candidate_over_https(tmp_path: Path) -> 
         automation.upload_review(
             review_dir, short, manifest_path, "https://trading.llmat.dev", token, opener=opener
         )
+
+
+def test_upload_review_prefers_a_github_oidc_token_inside_actions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_path = ROOT / "src/rh_mcp/manifests/read-manifest.json"
+    candidate = candidate_from_active()
+    candidate["tools"].append(
+        {
+            "provider_tool_name": "get_bond_quotes",
+            "description": "unreviewed",
+            "input_schema": {"type": "object", "properties": {}},
+            "output_schema": None,
+            "annotations": {"readOnlyHint": True},
+        }
+    )
+    summary = classify_candidate(candidate, manifest_path)
+    review_dir = tmp_path / "pending"
+    automation.write_private_review(
+        review_dir, write_json(tmp_path / "c.json", candidate), candidate, manifest_path, summary
+    )
+    short = summary.provider_surface_digest.split(":", 1)[1][:16]
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_URL", "https://gh.example/token?api-version=2.0")
+    monkeypatch.setenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", "runtime")
+    sent: list[Any] = []
+
+    class Response:
+        status = 201
+
+        def __init__(self, body: bytes = b"") -> None:
+            self.body = body
+
+        def read(self) -> bytes:
+            return self.body
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def opener(request: Any, timeout: float) -> Response:
+        sent.append(request)
+        if request.full_url.startswith("https://gh.example/"):
+            return Response(json.dumps({"value": "a.b.c"}).encode())
+        return Response()
+
+    # No token file at all: the OIDC token is enough.
+    automation.upload_review(
+        review_dir,
+        short,
+        manifest_path,
+        "https://trading.llmat.dev",
+        tmp_path / "missing",
+        opener=opener,
+    )
+    oidc, upload = sent
+    assert oidc.full_url == (
+        "https://gh.example/token?api-version=2.0&audience=https%3A%2F%2Ftrading.llmat.dev"
+    )
+    assert oidc.get_header("Authorization") == "Bearer runtime"
+    assert upload.get_header("Authorization") == "Bearer a.b.c"
+
+
+def test_review_site_jobs_prove_themselves_with_oidc_not_a_shared_secret() -> None:
+    refresh = (ROOT / ".github/workflows/manifest-refresh.yml").read_text()
+    discover = refresh.split("jobs:", 1)[1].split("  prepare_refresh_pr:", 1)[0]
+    assert "id-token: write" in discover
+    assert "secrets." not in discover
+    apply = (ROOT / ".github/workflows/manifest-review-apply.yml").read_text()
+    assert "id-token: write" in apply
+    assert "RH_MCP_REVIEW_CI_TOKEN" not in apply

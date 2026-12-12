@@ -28,6 +28,29 @@ that carries them.
 
 ## [Unreleased]
 
+### Added
+
+- `scripts/tool_review.py`: offline `report` / `worksheet` / `apply` for a
+  changed provider tool set. Classifies every new tool (suggested category,
+  risk flags, reasons; suggestion always `denied`), diffs every changed schema
+  and marks widenings, and writes a reviewed manifest only from a complete,
+  human-filled decision file. Trading-shaped tools cannot be allowed.
+- On a `review_required` run the probe Mac leaves a private classified review,
+  candidate and worksheet under
+  `~/Library/Application Support/rh-mcp/pending-review/`.
+- `rh_mcp.trading_floor`: a manifest-independent refusal of order-, exercise-
+  and transfer-shaped tool names and order-ticket arguments, enforced in the
+  private session's `call_tool` and at manifest load.
+
+### Changed
+
+- An already-allowed tool whose input widened, gained an order-ticket argument,
+  lost `readOnlyHint` or gained `destructiveHint` now routes to human review
+  instead of an auto-merging refresh (0.3.3 review, P2-2). Refresh PR bodies
+  carry a structured schema diff.
+- `mcp` floor raised to `>=2.2.0` (advisories fixed in 2.2.0); lock moves to
+  `mcp`/`mcp-types` 2.3.0. Full suite and every security-review suite pass on it.
+
 ## [0.4.4] — 2026-09-30
 
 ### Manifest

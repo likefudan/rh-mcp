@@ -63,6 +63,7 @@ from rh_mcp.config import GatewayConfig
 from rh_mcp.errors import ErrorCode, GatewayError
 from rh_mcp.models import Readiness
 from rh_mcp.schema import ensure_schema_supported, validate_instance
+from rh_mcp.trading_floor import is_trading_shaped
 from rh_mcp.validation import (
     freeze_json,
     invalid,
@@ -884,6 +885,17 @@ def _validate_entry(index: int, value: Any) -> ManifestEntry:
     # likely outcome of the first real `admin discover`, and a fail-closed
     # check with no remediation short of the provider changing its schema.
     if disposition == "allowed":
+        # The trading floor (`rh_mcp.trading_floor`) applies to reviews too: a
+        # manifest that allows an order-, exercise- or transfer-shaped tool is
+        # not a manifest this gateway will load, whoever signed it off. The
+        # transport refuses the call regardless; failing here makes the mistake
+        # visible at readiness rather than at the first invocation.
+        if is_trading_shaped(entry["provider_tool_name"], input_schema):
+            invalid(
+                f"entries[{index}] allows a trading-shaped tool; this gateway's boundary "
+                "is no trading, so such a tool can only be denied",
+                _LOCAL,
+            )
         ensure_schema_supported(input_schema, _LOCAL, path=f"entries[{index}].input_schema")
         if output_schema is not None:
             ensure_schema_supported(

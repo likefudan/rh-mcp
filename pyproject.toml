@@ -24,7 +24,7 @@ requires-python = ">=3.12"
 # transport in `transport.py` subclasses.
 dependencies = [
     "httpx2>=2.5.0,<3.0.0",
-    "mcp>=2.0.0,<3.0.0",
+    "mcp>=2.2.0,<3.0.0",
 ]
 
 [project.scripts]

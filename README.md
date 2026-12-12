@@ -205,11 +205,52 @@ triggerable by a pull request.
 
 When the tool set is unchanged, the GitHub-hosted half carries every reviewed
 decision forward, bumps the patch version, opens a PR and enables auto-merge.
-The owner still has to read the provider diff and approve it. When a tool
-appears or disappears, the bot instead opens a blocked Draft PR containing
-only counts and hashes; unreviewed provider names remain encrypted. The owner
-re-runs `rh-mcp admin discover` locally before authoring the required
-`capability`, `disposition`, `mutates` and `rationale` decisions.
+The owner still has to read the provider diff and approve it; the PR body now
+carries a structured per-tool schema diff. When a tool appears or disappears
+— **or an already-allowed tool's input widens** (a new property, a relaxed
+`required`, an opened `additionalProperties`, a wider enum or bound), gains an
+order-ticket argument, loses `readOnlyHint` or gains `destructiveHint` — the bot
+instead opens a blocked Draft PR containing only counts and hashes; unreviewed
+provider names remain encrypted. The last case is the 0.3.3 review's P2-2: a
+refresh used to carry `allowed` onto a widened write in silence.
+
+#### Reviewing a changed tool set
+
+The probe Mac already holds the plaintext observation, so on a
+`review_required` run it also leaves a private, owner-only (`0700`/`0600`)
+review in `~/Library/Application Support/rh-mcp/pending-review/<surface>/`,
+named by the same 16-hex prefix as the Draft PR's branch:
+
+- `review.md` — every added, removed and changed tool, with a **suggested
+  category** (`trading`, `account_control`, `mutation`, `evaluate`, `read`,
+  `unknown`), **risk flags** (`ORDER_ARGUMENTS`, `TRADING_SHAPED_NAME`,
+  `READ_ONLY_HINT_CONFLICT`, `ACCOUNT_SCOPED`, `DESTRUCTIVE_HINT`,
+  `DESCRIPTION_DIRECTIVE`, …), the reasons, and a schema diff marking every
+  widening;
+- `candidate.json` — the stable observation;
+- `decisions.json` — a worksheet. Every new tool is pre-filled `denied` and
+  `reviewed: false`.
+
+The classifier is `scripts/tool_review.py`. It reads names, input property
+names, annotations and description wording and says what a tool *looks like*;
+it never decides. Checked against the 76 human decisions in the shipped
+manifest, its suggested `mutates` agrees with every one, and every order tool
+classifies as `trading`. Fill the worksheet (disposition, mutates, a rationale,
+`reviewed: true`; acknowledge removals; `keep` or `deny` each widened allowed
+tool), then:
+
+```
+uv run python scripts/tool_review.py apply candidate.json decisions.json --reviewer "<name>"
+```
+
+`apply` refuses when any decision is missing or unreviewed, when the worksheet
+was written for a different candidate or base manifest, when a write-shaped
+tool is allowed as `mutates: false`, and always when a trading-shaped tool is
+allowed. It carries every other decision forward verbatim, stamps the review,
+and checks that the result loads. Updating the pinned digest and the pinned
+input tables in `tests/test_manifest.py` stays a deliberate, separate step.
+The same three commands (`report`, `worksheet`, `apply`) work on any candidate
+from `rh-mcp admin discover`, off the probe Mac too.
 
 One-time repository setup:
 
@@ -259,10 +300,20 @@ their checksums. Existing tags and releases are never moved or overwritten.
 ### One residual risk, and it is a requirement on you
 
 A caller that imports underscore-prefixed internals by name can still assemble
-a session that bypasses the manifest and places an order. This is accepted
-rather than fixed: DESIGN.md §3 already says importing this package into a
-privileged process is not a security boundary, so a caller able to do that
-already holds the credential.
+a session that bypasses the manifest. This is accepted rather than fixed:
+DESIGN.md §3 already says importing this package into a privileged process is
+not a security boundary, so a caller able to do that already holds the
+credential.
+
+It is narrower than it was. `rh_mcp.trading_floor` is a manifest-independent
+floor checked inside the private session's `call_tool` itself: a tool name
+shaped like placing, cancelling, replacing, reviewing or previewing an order,
+exercising an option or moving money, or any order-ticket argument (`side`,
+`quantity`, `limit_price`, `time_in_force`, `legs`, …), is refused before the
+wire. The call the v0.2.0 reviewer demonstrated — `place_equity_order` through
+`_open_provider_session` — now fails with `capability_denied`. The same floor
+makes a manifest that *allows* such a tool fail to load. What it does not stop
+is a caller that builds its own MCP client from the stored token.
 
 The consequence is exact, and the reviewer recorded it as a consumer
 requirement:

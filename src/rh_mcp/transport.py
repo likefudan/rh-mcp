@@ -80,6 +80,7 @@ from rh_mcp.config import PRODUCTION_RESOURCE_URL, GatewayConfig, ResourceLimits
 from rh_mcp.errors import ErrorCode, GatewayError
 from rh_mcp.manifest import ObservedSurface, ObservedTool
 from rh_mcp.schema import validate_instance
+from rh_mcp.trading_floor import refuses_call as _refuses_trading_call
 from rh_mcp.validation import is_encodable
 
 logger = logging.getLogger(__name__)
@@ -1202,6 +1203,16 @@ class _PrivateSession:
             _fail(ErrorCode.INPUT_INVALID, "a provider tool name is required")
         if not isinstance(arguments, Mapping):
             _fail(ErrorCode.INPUT_INVALID, "tool arguments must be a JSON object")
+        # The manifest-independent floor (`rh_mcp.trading_floor`). Everything
+        # above trusts the name; this does not. It is the one check here that a
+        # caller reaching this method through underscore-prefixed internals, or
+        # a review that mistakenly allowed an order tool, cannot get past. The
+        # refusal reads exactly like an unknown capability, so it maps nothing.
+        if _refuses_trading_call(reviewed_tool_name, arguments):
+            _fail(
+                ErrorCode.CAPABILITY_DENIED,
+                "capability is not a reviewed read capability of the active manifest",
+            )
 
         bounded_arguments = bound_json(
             arguments, self._request_budget, ErrorCode.INPUT_INVALID, label="tool arguments"

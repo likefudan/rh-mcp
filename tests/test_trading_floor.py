@@ -71,7 +71,7 @@ def test_every_order_tool_is_trading_shaped_and_denied() -> None:
         "replace_option_order",
         "transfer_funds",
         "initiate_ach_deposit",
-        "close_and_sell_position",
+        "liquidate_position",
         "review_order",
     ],
 )
@@ -85,6 +85,12 @@ def test_trading_names_are_refused(name: str) -> None:
 )
 def test_order_history_reads_are_not_refused_by_name(name: str) -> None:
     assert trading_name_reasons(name) == ()
+
+
+@pytest.mark.parametrize("name", ["get_short_interest", "get_buy_sell_ratings"])
+def test_plausible_reads_are_not_refused_forever(name: str) -> None:
+    """The floor cannot be overridden, so a false positive is permanent."""
+    assert not refuses_call(name, {"symbol": "AAPL"})
 
 
 @pytest.mark.parametrize("key", ["side", "quantity", "limit_price", "time_in_force", "legs"])

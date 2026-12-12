@@ -40,6 +40,12 @@ from collections.abc import Iterable, Mapping
 from typing import Any, Final
 
 # Name tokens that make a tool trading- or funds-shaped on their own.
+#
+# The floor cannot be overridden by a review, so a false positive denies a tool
+# forever. Words a legitimate read plausibly carries (`buy`/`sell` ratings,
+# `short` interest, a dividend `amount`) are left to the classifier, which
+# flags rather than refuses; the order-ticket argument names below and the
+# `order` noun catch the real order tools without them.
 TRADING_VERB_TOKENS: Final[frozenset[str]] = frozenset(
     {
         "place",
@@ -50,9 +56,6 @@ TRADING_VERB_TOKENS: Final[frozenset[str]] = frozenset(
         "submit",
         "exercise",
         "liquidate",
-        "buy",
-        "sell",
-        "short",
         "transfer",
         "withdraw",
         "withdrawal",
@@ -88,7 +91,6 @@ ORDER_ARGUMENT_NAMES: Final[frozenset[str]] = frozenset(
         "allow_shorts",
         "order_type",
         "position_effect",
-        "amount",
         "destination_account",
         "source_account",
     }

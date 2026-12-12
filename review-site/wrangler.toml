@@ -1,0 +1,22 @@
+name = "rh-mcp-review"
+main = "src/worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+
+routes = [{ pattern = "trading.llmat.dev", custom_domain = true }]
+
+[[r2_buckets]]
+binding = "REVIEWS"
+bucket_name = "rh-mcp-reviews"
+
+[vars]
+RP_ID = "trading.llmat.dev"
+ORIGIN = "https://trading.llmat.dev"
+GITHUB_REPO = "likefudan/rh-mcp"
+# Set at deploy time (not secret, but account-specific):
+#   ACCESS_TEAM_DOMAIN = "<team>.cloudflareaccess.com"
+#   ACCESS_AUD         = "<Access application AUD tag>"
+#   ALLOWED_EMAILS     = "<reviewer email>"
+#   REVIEWER_PASSKEYS  = contents of .github/reviewer-passkeys.json
+# Secrets (wrangler secret put):
+#   UPLOAD_TOKEN, CI_TOKEN, GITHUB_DISPATCH_TOKEN

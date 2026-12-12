@@ -723,6 +723,98 @@ def build_worksheet(diff: SurfaceDiff, candidate: Mapping[str, Any]) -> dict[str
     }
 
 
+def build_bundle(diff: SurfaceDiff, candidate: Mapping[str, Any]) -> dict[str, Any]:
+    """Everything the web reviewer shows, as data rather than Markdown.
+
+    Carries the same classification and worksheet as `report`/`worksheet`.
+    The web page renders it and pre-checks decisions against it, but nothing
+    on the web side is authoritative: `apply` recomputes all of it from the
+    candidate before writing a manifest.
+    """
+    observed = {tool["provider_tool_name"]: tool for tool in candidate["tools"]}
+    added = []
+    for change in diff.of("added"):
+        c = change.classification
+        assert c is not None
+        tool = observed[change.name]
+        schema = tool["input_schema"]
+        added.append(
+            {
+                "name": change.name,
+                "category": c.category,
+                "category_note": c.note,
+                "suggested_mutates": c.suggested_mutates,
+                "flags": list(c.flags),
+                "reasons": list(c.reasons),
+                "inputs": sorted(_properties(schema)),
+                "required": sorted(schema.get("required") or []),
+                "annotations": tool.get("annotations") or {},
+                "description": tool.get("description") or "",
+                "input_schema": schema,
+            }
+        )
+    changed = [
+        {
+            "name": change.name,
+            "disposition": change.disposition,
+            "risk": change.risk,
+            "needs_review": bool(change.risk),
+            "input_changes": [vars(c) for c in change.input_changes],
+            "output_changes": [vars(c) for c in change.output_changes],
+            "annotation_changes": change.annotation_changes,
+            "description_changed": change.description_changed,
+        }
+        for change in diff.of("changed")
+    ]
+    return {
+        "format": "rh-mcp-review-bundle/1",
+        "candidate_sha256": diff.candidate_sha256,
+        "base_manifest_version": diff.manifest_version,
+        "base_manifest_digest": diff.manifest_digest,
+        "observed_at": candidate["observed_at"],
+        "prior_count": diff.prior_count,
+        "observed_count": diff.observed_count,
+        "added": added,
+        "removed": [{"name": c.name, "was": c.disposition} for c in diff.of("removed")],
+        "changed": changed,
+        "worksheet": build_worksheet(diff, candidate),
+    }
+
+
+def worksheet_from_signed(diff: SurfaceDiff, signed: Mapping[str, Any]) -> dict[str, Any]:
+    """Expand the minimal decisions a reviewer signed into a full worksheet.
+
+    The signed form carries only decisions — never a `reviewed` flag, because
+    the signature *is* the review. Anything the signature does not cover is
+    rebuilt here from the candidate, never taken from the network.
+    """
+    sheet = build_worksheet(diff, {"tools": []})
+    decisions = signed.get("decisions")
+    if not isinstance(decisions, Mapping):
+        raise ReviewError("signed approval carries no decisions")
+    for name, decision in (decisions.get("added") or {}).items():
+        if name not in sheet["added"] or not isinstance(decision, Mapping):
+            raise ReviewError(f"signed decision for unknown added tool {name!r}")
+        sheet["added"][name].update(
+            capability=decision.get("capability"),
+            disposition=decision.get("disposition"),
+            mutates=decision.get("mutates"),
+            rationale=decision.get("rationale"),
+            reviewed=True,
+        )
+    for name in decisions.get("removed") or []:
+        if name not in sheet["removed"]:
+            raise ReviewError(f"signed acknowledgement for unknown removed tool {name!r}")
+        sheet["removed"][name]["acknowledged"] = True
+    for name, decision in (decisions.get("changed_allowed") or {}).items():
+        if name not in sheet["changed_allowed"] or not isinstance(decision, Mapping):
+            raise ReviewError(f"signed decision for unknown changed tool {name!r}")
+        sheet["changed_allowed"][name].update(
+            action=decision.get("action"), rationale=decision.get("rationale"), reviewed=True
+        )
+    return sheet
+
+
 # --------------------------------------------------------------------------
 # Apply
 

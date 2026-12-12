@@ -1,0 +1,204 @@
+// Pure helpers shared by the Worker, the browser page and the tests.
+//
+// Nothing in here is authoritative. The Worker uses these to refuse obviously
+// bad input early; the real checks run again in `scripts/review_approval.py`
+// and `scripts/tool_review.py` on a GitHub-hosted runner, against passkey
+// public keys committed to the repository.
+
+export const APPROVAL_FORMAT = "rh-mcp-review-approval/1";
+export const BUNDLE_FORMAT = "rh-mcp-review-bundle/1";
+export const REVIEW_ID = /^[0-9a-f]{16}$/;
+const CAPABILITY = /^[a-z][a-z0-9_]*$/;
+const MIN_RATIONALE = 20;
+const WRITE_CATEGORIES = new Set(["mutation", "account_control", "unknown"]);
+
+// Byte-identical to Python's
+// json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+// for the values a signed approval holds: objects, arrays, strings, booleans,
+// null and integers. Floats are refused rather than risk a formatting split.
+export function canonicalJson(value) {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return JSON.stringify(value);
+  }
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) throw new Error("only integers may be signed");
+    return String(value);
+  }
+  if (Array.isArray(value)) return "[" + value.map(canonicalJson).join(",") + "]";
+  if (typeof value === "object") {
+    // Python sorts by code point; JS sorts UTF-16 units. They agree for the
+    // ASCII keys used here, and a non-ASCII key is refused.
+    const keys = Object.keys(value).sort();
+    for (const key of keys) {
+      if (/[^\x00-\x7f]/.test(key)) throw new Error("non-ASCII keys are not signed");
+    }
+    return "{" + keys.map((k) => JSON.stringify(k) + ":" + canonicalJson(value[k])).join(",") + "}";
+  }
+  throw new Error(`cannot sign a ${typeof value}`);
+}
+
+export function b64urlEncode(bytes) {
+  let binary = "";
+  for (const byte of new Uint8Array(bytes)) binary += String.fromCharCode(byte);
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+export function b64urlDecode(text) {
+  if (typeof text !== "string") throw new Error("expected base64url text");
+  const padded = text.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((text.length + 3) % 4);
+  const binary = atob(padded);
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+export function b64Decode(text) {
+  return Uint8Array.from(atob(text), (c) => c.charCodeAt(0));
+}
+
+export async function sha256(bytes) {
+  return new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+}
+
+export async function challengeFor(signed) {
+  return sha256(new TextEncoder().encode(canonicalJson(signed)));
+}
+
+export function timingSafeEqual(a, b) {
+  const x = new TextEncoder().encode(String(a));
+  const y = new TextEncoder().encode(String(b));
+  let diff = x.length ^ y.length;
+  for (let i = 0; i < Math.max(x.length, y.length); i++) diff |= (x[i] ?? 0) ^ (y[i] ?? 0);
+  return diff === 0;
+}
+
+// WebAuthn ES256 signatures are DER; WebCrypto wants raw r||s.
+export function derToRawSignature(der) {
+  const bytes = new Uint8Array(der);
+  let offset = 0;
+  const expect = (tag) => {
+    if (bytes[offset++] !== tag) throw new Error("malformed DER signature");
+  };
+  const readLength = () => {
+    const first = bytes[offset++];
+    if (first < 0x80) return first;
+    if (first === 0x81) return bytes[offset++];
+    throw new Error("malformed DER length");
+  };
+  expect(0x30);
+  const total = readLength();
+  if (total + offset !== bytes.length) throw new Error("malformed DER signature length");
+  const out = new Uint8Array(64);
+  for (const position of [0, 32]) {
+    expect(0x02);
+    let length = readLength();
+    let int = bytes.slice(offset, offset + length);
+    offset += length;
+    while (int.length > 32 && int[0] === 0) int = int.slice(1);
+    if (int.length > 32) throw new Error("integer too long for P-256");
+    out.set(int, position + 32 - int.length);
+  }
+  return out;
+}
+
+export function validateDecisions(bundle, signed) {
+  const problems = [];
+  const need = (ok, message) => ok || problems.push(message);
+  const decisions = signed?.decisions ?? {};
+  need(signed?.candidate_sha256 === bundle.candidate_sha256, "decisions are for a different candidate");
+  need(signed?.base_manifest_digest === bundle.base_manifest_digest, "decisions are for a different base manifest");
+
+  const added = decisions.added ?? {};
+  const expectedAdded = bundle.added.map((t) => t.name).sort();
+  need(JSON.stringify(Object.keys(added).sort()) === JSON.stringify(expectedAdded), "every added tool needs a decision");
+  for (const tool of bundle.added) {
+    const d = added[tool.name];
+    if (!d) continue;
+    const at = `added.${tool.name}`;
+    need(d.disposition === "allowed" || d.disposition === "denied", `${at}: choose allowed or denied`);
+    need(typeof d.mutates === "boolean", `${at}: mutates must be true or false`);
+    need(typeof d.rationale === "string" && d.rationale.trim().length >= MIN_RATIONALE, `${at}: write a rationale (at least ${MIN_RATIONALE} characters)`);
+    need(typeof d.capability === "string" && CAPABILITY.test(d.capability), `${at}: capability must be snake_case`);
+    if (d.disposition === "allowed") {
+      need(tool.category !== "trading", `${at}: trading-shaped tools cannot be allowed`);
+      need(!(tool.flags.includes("READ_ONLY_HINT_CONFLICT") && d.mutates === false), `${at}: allowed as non-mutating although its shape says it writes`);
+      if (WRITE_CATEGORIES.has(tool.category)) need(d.mutates === true, `${at}: a write-shaped tool allowed with mutates=false`);
+    }
+  }
+
+  const removed = [...(decisions.removed ?? [])].sort();
+  need(JSON.stringify(removed) === JSON.stringify(bundle.removed.map((t) => t.name).sort()), "acknowledge every removed tool");
+
+  const changed = decisions.changed_allowed ?? {};
+  const risky = bundle.changed.filter((c) => c.needs_review).map((c) => c.name).sort();
+  need(JSON.stringify(Object.keys(changed).sort()) === JSON.stringify(risky), "every widened allowed tool needs keep or deny");
+  for (const name of risky) {
+    const d = changed[name];
+    if (!d) continue;
+    need(d.action === "keep" || d.action === "deny", `changed_allowed.${name}: choose keep or deny`);
+    need(typeof d.rationale === "string" && d.rationale.trim().length >= MIN_RATIONALE, `changed_allowed.${name}: write a rationale (at least ${MIN_RATIONALE} characters)`);
+  }
+  return problems;
+}
+
+// Mirrors `verify_approval` in scripts/review_approval.py.
+export async function verifyAssertion(signed, assertion, registry) {
+  const passkey = registry.passkeys.find((p) => p.credential_id === assertion?.credential_id);
+  if (!passkey) throw new Error("signed by a passkey that is not registered");
+  const authenticatorData = b64urlDecode(assertion.authenticator_data);
+  const clientDataBytes = b64urlDecode(assertion.client_data_json);
+  const clientData = JSON.parse(new TextDecoder().decode(clientDataBytes));
+  if (clientData.type !== "webauthn.get") throw new Error("not a WebAuthn authentication");
+  if (clientData.origin !== registry.origin) throw new Error("wrong origin");
+  if (clientData.crossOrigin === true) throw new Error("cross-origin assertion");
+  if (clientData.challenge !== b64urlEncode(await challengeFor(signed))) {
+    throw new Error("the signature does not cover these decisions");
+  }
+  if (authenticatorData.length < 37) throw new Error("authenticator data truncated");
+  const rpHash = await sha256(new TextEncoder().encode(registry.rp_id));
+  if (!timingSafeEqual(b64urlEncode(authenticatorData.slice(0, 32)), b64urlEncode(rpHash))) {
+    throw new Error("wrong relying party");
+  }
+  const flags = authenticatorData[32];
+  if (!(flags & 0x01) || !(flags & 0x04)) throw new Error("user presence and verification required");
+  const key = await crypto.subtle.importKey(
+    "spki",
+    b64Decode(passkey.public_key_spki),
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["verify"],
+  );
+  const message = new Uint8Array(authenticatorData.length + 32);
+  message.set(authenticatorData, 0);
+  message.set(await sha256(clientDataBytes), authenticatorData.length);
+  const ok = await crypto.subtle.verify(
+    { name: "ECDSA", hash: "SHA-256" },
+    key,
+    derToRawSignature(b64urlDecode(assertion.signature)),
+    message,
+  );
+  if (!ok) throw new Error("the passkey signature does not verify");
+  return passkey;
+}
+
+// Cloudflare Access: verify the RS256 JWT the edge attaches to every request.
+export async function verifyAccessJwt(token, { teamDomain, audience, allowedEmails, fetchCerts }) {
+  if (!token) throw new Error("no Access token");
+  const [h, p, s] = token.split(".");
+  if (!h || !p || !s) throw new Error("malformed Access token");
+  const header = JSON.parse(new TextDecoder().decode(b64urlDecode(h)));
+  const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(p)));
+  if (header.alg !== "RS256") throw new Error("unexpected Access algorithm");
+  const certs = await fetchCerts(`https://${teamDomain}/cdn-cgi/access/certs`);
+  const jwk = certs.keys.find((k) => k.kid === header.kid);
+  if (!jwk) throw new Error("unknown Access signing key");
+  const key = await crypto.subtle.importKey("jwk", jwk, { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }, false, ["verify"]);
+  const ok = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, b64urlDecode(s), new TextEncoder().encode(`${h}.${p}`));
+  if (!ok) throw new Error("Access token signature invalid");
+  const now = Math.floor(Date.now() / 1000);
+  if (typeof payload.exp !== "number" || payload.exp < now) throw new Error("Access token expired");
+  if (payload.iss !== `https://${teamDomain}`) throw new Error("Access token issuer mismatch");
+  const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
+  if (!aud.includes(audience)) throw new Error("Access token audience mismatch");
+  const email = String(payload.email ?? "").toLowerCase();
+  if (!allowedEmails.includes(email)) throw new Error("this account may not review");
+  return email;
+}

@@ -421,6 +421,71 @@ def write_private_review(
     return destination
 
 
+DEFAULT_UPLOAD_TOKEN = Path.home() / "Library/Application Support/rh-mcp/review-upload-token"
+MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+
+
+def upload_review(
+    review_dir: Path,
+    surface_short: str,
+    manifest_path: Path,
+    site_url: str,
+    token_path: Path = DEFAULT_UPLOAD_TOKEN,
+    *,
+    opener: Any = None,
+) -> str:
+    """Send the private review to the web review site, over HTTPS only.
+
+    The token lives on this Mac (0600), not in GitHub: the credential-bearing
+    job still receives no repository secret. It can only *add* a pending
+    review; it cannot approve, read approvals, or reach GitHub. The candidate
+    travels with the bundle because the approval workflow needs it after the
+    one-day encrypted Actions artifact has expired.
+    """
+    import urllib.request
+
+    from tool_review import build_bundle
+
+    if not site_url.startswith("https://"):
+        raise AutomationError("the review site must be an https:// URL")
+    if not re.fullmatch(r"[0-9a-f]{16}", surface_short):
+        raise AutomationError("surface id must be 16 lowercase hex characters")
+    if token_path.is_symlink() or not token_path.is_file():
+        raise AutomationError(f"no review upload token at {token_path}")
+    if token_path.stat().st_mode & 0o077:
+        raise AutomationError(f"{token_path} must be readable by its owner only (chmod 600)")
+    token = token_path.read_text(encoding="utf-8").strip()
+    candidate_path = review_dir / surface_short / "candidate.json"
+    candidate = _load_candidate(candidate_path)
+    from tool_review import diff_surface as _diff
+
+    body = json.dumps(
+        {
+            "review_id": surface_short,
+            "bundle": build_bundle(_diff(candidate, manifest_path), candidate),
+            "candidate": candidate,
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    if len(body) > MAX_UPLOAD_BYTES:
+        raise AutomationError("review bundle is larger than the site accepts")
+    request = urllib.request.Request(
+        site_url.rstrip("/") + "/api/upload",
+        data=body,
+        method="POST",
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+    )
+    open_url = opener or urllib.request.urlopen
+    try:
+        with open_url(request, timeout=30) as response:
+            status = getattr(response, "status", 200)
+    except Exception as exc:  # noqa: BLE001 - reported by class only, never the body
+        raise AutomationError(f"review upload failed ({type(exc).__name__})") from None
+    if status not in (200, 201):
+        raise AutomationError(f"review upload failed with HTTP {status}")
+    return site_url.rstrip("/") + f"/#/review/{surface_short}"
+
+
 def probe(
     *,
     manifest_path: Path,
@@ -798,7 +863,9 @@ unreviewed tool names or schemas.
 - Provider surface digest: `{summary["provider_surface_digest"]}`
 - Encrypted Actions run: {run_url}
 
-The probe Mac holds a private, classified review for this observation in
+If the web review site is configured, review and sign this observation at
+`<RH_MCP_REVIEW_SITE_URL>/#/review/{short}`; approving there opens the manifest
+PR for you. Otherwise, the probe Mac holds a private, classified review in
 `~/Library/Application Support/rh-mcp/pending-review/{short}/`:
 `review.md` (diff, suggested category and risk flags per tool), the plaintext
 `candidate.json`, and a `decisions.json` worksheet. Every suggestion is
@@ -856,6 +923,13 @@ def main(argv: list[str] | None = None) -> int:
     prepare.add_argument("--repo-root", type=Path, default=REPO_ROOT)
     prepare.add_argument("--report", type=Path, required=True)
 
+    upload = sub.add_parser("upload-review")
+    upload.add_argument("--manifest", type=Path, default=PACKAGED_MANIFEST_PATH)
+    upload.add_argument("--review-dir", type=Path, default=DEFAULT_REVIEW_DIR)
+    upload.add_argument("--surface-short", required=True)
+    upload.add_argument("--site-url", required=True)
+    upload.add_argument("--token-file", type=Path, default=DEFAULT_UPLOAD_TOKEN)
+
     marker = sub.add_parser("write-review-marker")
     marker.add_argument("--summary", type=Path, required=True)
     marker.add_argument("--destination", type=Path, required=True)
@@ -890,6 +964,15 @@ def main(argv: list[str] | None = None) -> int:
                 diagnostic_log=args.diagnostic_log,
             )
             print("credential store readable on this runner")
+        elif args.command == "upload-review":
+            link = upload_review(
+                args.review_dir,
+                args.surface_short,
+                args.manifest,
+                args.site_url,
+                args.token_file,
+            )
+            print(f"review uploaded: {link}")
         elif args.command == "prepare-refresh":
             version = prepare_refresh(args.candidate, args.repo_root, args.report)
             print(f"prepared same-set refresh for v{version}")

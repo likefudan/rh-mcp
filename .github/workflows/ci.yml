@@ -128,6 +128,18 @@ jobs:
   # actually installs, which is not the same thing: package data can be missing
   # from a wheel while every source-tree test passes, and the manifest *is*
   # package data. A gateway whose manifest did not install cannot become ready.
+  # The web review site's Worker and page helpers. The Python suite above also
+  # runs one test that signs with this JavaScript and verifies with
+  # `scripts/review_approval.py`, so the two canonical forms cannot drift.
+  review-site:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+      - run: node --test review-site/test/*.test.js
+
   package:
     runs-on: ubuntu-latest
     steps:

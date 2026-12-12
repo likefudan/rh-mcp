@@ -361,7 +361,10 @@ def test_a_signed_permission_change_closes_and_opens_tools(tmp_path: Path) -> No
     passkey = OpensslPasskey(tmp_path)
     signed = _permission(
         {
-            "get_equity_quotes": {"disposition": "denied", "rationale": "No consumer reads quotes from here any more."},
+            "get_equity_quotes": {
+                "disposition": "denied",
+                "rationale": "No consumer reads quotes from here any more.",
+            },
             "get_sec_filing": {
                 "disposition": "allowed",
                 "rationale": "Research reads SEC filings.",
@@ -460,3 +463,27 @@ def test_cli_apply_permissions_writes_manifest_and_record(tmp_path: Path) -> Non
         load_manifest_text(manifest.read_text()).digest
         != load_manifest_text(MANIFEST.read_text()).digest
     )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_the_site_locks_every_tool_python_would_refuse_to_open() -> None:
+    """The page's trading lock is only a hint, but it must not offer what apply refuses."""
+    from tool_review import CATEGORY_TRADING, classify_tool
+
+    script = (
+        "import('" + (ROOT / "review-site/src/lib.js").as_uri() + "').then((m) => {"
+        "const names = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+        "console.log(JSON.stringify(names.filter((n) => m.tradingLocked(n))));})"
+    )
+    entries = json.loads(MANIFEST.read_text())["entries"]
+    names = [e["provider_tool_name"] for e in entries]
+    out = subprocess.run(
+        ("node", "-e", script), input=json.dumps(names), capture_output=True, text=True, check=True
+    )
+    locked = set(json.loads(out.stdout))
+    for e in entries:
+        c = classify_tool(
+            e["provider_tool_name"], e["input_schema"], e["annotations"], e["description"]
+        )
+        if c.category == CATEGORY_TRADING:
+            assert e["provider_tool_name"] in locked, e["provider_tool_name"]

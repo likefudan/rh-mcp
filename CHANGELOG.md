@@ -30,6 +30,18 @@ that carries them.
 
 ### Added
 
+- Web review site (`review-site/`, Cloudflare Worker for `trading.llmat.dev`):
+  review new and changed tools in a browser behind Cloudflare Access, and sign
+  the decisions with a passkey. `scripts/review_approval.py` verifies the
+  WebAuthn signature against `.github/reviewer-passkeys.json` (empty until a
+  passkey is registered, so nothing is accepted yet), re-applies every
+  `tool_review.py` rule, and the `manifest-review-apply` workflow opens a PR
+  that still needs the owner's GitHub approval.
+- The probe Mac uploads the classified review when `RH_MCP_REVIEW_SITE_URL` is
+  set, using a token kept on the Mac, not in GitHub.
+
+### Added
+
 - `scripts/tool_review.py`: offline `report` / `worksheet` / `apply` for a
   changed provider tool set. Classifies every new tool (suggested category,
   risk flags, reasons; suggestion always `denied`), diffs every changed schema

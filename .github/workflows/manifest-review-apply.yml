@@ -1,0 +1,97 @@
+name: Apply a passkey-signed web review
+run-name: Apply web review ${{ inputs.review_id }}
+
+# Dispatched by the review site (`review-site/`) after the owner signs a
+# decision with a passkey. Nothing here trusts the site: the approval and the
+# candidate are fetched, the signature is verified against the public keys
+# committed in `.github/reviewer-passkeys.json`, and `tool_review.py` rules
+# run again before a manifest is written. The result is an ordinary PR; branch
+# protection still requires the owner's approval to merge it.
+on:
+  workflow_dispatch:
+    inputs:
+      review_id:
+        description: 16-hex provider-surface prefix
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest-review-apply-${{ inputs.review_id }}
+  cancel-in-progress: false
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Refuse a malformed review id
+        env:
+          REVIEW_ID: ${{ inputs.review_id }}
+        run: |
+          [[ "$REVIEW_ID" =~ ^[0-9a-f]{16}$ ]] || { echo "bad review id"; exit 1; }
+
+      - name: Mint a repository-scoped bot token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RH_MCP_BOT_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RH_MCP_BOT_APP_PRIVATE_KEY }}
+
+      - uses: actions/checkout@v7
+        with:
+          token: ${{ steps.app.outputs.token }}
+          persist-credentials: true
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      - run: uv sync --frozen
+
+      - name: Fetch the signed approval and its candidate
+        env:
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL }}
+          CI_TOKEN: ${{ secrets.RH_MCP_REVIEW_CI_TOKEN }}
+          REVIEW_ID: ${{ inputs.review_id }}
+        run: |
+          test -n "$SITE_URL" && test -n "$CI_TOKEN" || { echo "review site not configured"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/review"
+          for part in approval candidate; do
+            curl --fail --silent --show-error --proto '=https' --max-time 30 \
+              -H "Authorization: Bearer $CI_TOKEN" \
+              -o "$RUNNER_TEMP/review/$part.json" \
+              "$SITE_URL/api/ci/reviews/$REVIEW_ID/$part"
+          done
+
+      - name: Verify the passkey signature and write the reviewed manifest
+        run: >-
+          uv run python scripts/review_approval.py apply
+          --candidate "$RUNNER_TEMP/review/candidate.json"
+          --approval "$RUNNER_TEMP/review/approval.json"
+          --record-dir manifest-reviews
+
+      - name: Open the manifest PR for the owner's approval
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          REVIEW_ID: ${{ inputs.review_id }}
+        run: |
+          branch="automation/web-review-$REVIEW_ID"
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
+            echo "A branch already records this review."
+            exit 0
+          fi
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add src/rh_mcp/manifests/read-manifest.json "manifest-reviews/$REVIEW_ID.md" \
+            "manifest-reviews/$REVIEW_ID.approval.json"
+          git diff --cached --check
+          git commit -m "Apply passkey-signed web review $REVIEW_ID"
+          git push origin "HEAD:refs/heads/$branch"
+          gh pr create --base main --head "$branch" \
+            --title "Apply web review $REVIEW_ID: Robinhood tool decisions" \
+            --body-file "manifest-reviews/$REVIEW_ID.md"

@@ -252,6 +252,12 @@ input tables in `tests/test_manifest.py` stays a deliberate, separate step.
 The same three commands (`report`, `worksheet`, `apply`) work on any candidate
 from `rh-mcp admin discover`, off the probe Mac too.
 
+The same review can be done in a browser: `review-site/` is a Cloudflare
+Worker for `trading.llmat.dev` that shows the classified review behind
+Cloudflare Access, takes the decisions, and has you sign them with a passkey.
+GitHub Actions verifies that signature against `.github/reviewer-passkeys.json`
+and opens the manifest PR. See `review-site/README.md`.
+
 One-time repository setup:
 
 1. Add this Mac as a **repository-scoped** self-hosted Actions runner and give

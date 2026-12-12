@@ -1,0 +1,288 @@
+"""Verify a passkey-signed web review and turn it into a reviewed manifest.
+
+The review site (`review-site/`) lets the owner decide new or changed tools in
+a browser. Its decision is only worth something if it cannot be forged by the
+site itself, so the site is not trusted here:
+
+* The reviewer signs the decisions with a passkey. The WebAuthn challenge is
+  the SHA-256 of the canonical JSON of exactly what was decided — review id,
+  candidate hash, base manifest digest and the decisions. The signature binds
+  all of it to the reviewer's authenticator, with user verification.
+* The public keys that may sign live in this repository
+  (`.github/reviewer-passkeys.json`), added by a reviewed PR. A compromised
+  site, Worker secret or storage bucket can withhold or replay a review; it
+  cannot invent one, change one, or apply one to a different observation.
+* After verification `tool_review.apply_decisions` recomputes the diff and the
+  classification from the candidate and enforces every rule again: complete
+  decisions, no trading-shaped tool allowed, write-shaped tools mutate.
+
+The signature check uses the `openssl` CLI, like the observation encryption
+in `manifest_automation.py`, so this adds no Python dependency.
+
+Usage (in `.github/workflows/manifest-review-apply.yml`):
+
+    uv run python scripts/review_approval.py apply \\
+        --candidate candidate.json --approval approval.json \\
+        --record-dir manifest-reviews
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / "src"))
+sys.path.insert(0, str(REPO_ROOT / "scripts"))
+
+from tool_review import (  # noqa: E402
+    ReviewError,
+    apply_decisions,
+    diff_surface,
+    load_candidate,
+    summarize_apply,
+    worksheet_from_signed,
+)
+
+from rh_mcp.manifest import FULL_MANIFEST_DIGEST_FIELD, PACKAGED_MANIFEST_PATH  # noqa: E402
+
+APPROVAL_FORMAT = "rh-mcp-review-approval/1"
+PASSKEYS_PATH = REPO_ROOT / ".github/reviewer-passkeys.json"
+
+# WebAuthn authenticator-data flags.
+_FLAG_USER_PRESENT = 0x01
+_FLAG_USER_VERIFIED = 0x04
+
+
+def canonical_json(value: Any) -> bytes:
+    """The byte form both sides hash. Mirrored by `canonicalJson` in the Worker."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+
+
+def b64url_decode(text: str) -> bytes:
+    if not isinstance(text, str):
+        raise ReviewError("expected a base64url string")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+@dataclass(frozen=True)
+class Passkey:
+    credential_id: str
+    name: str
+    public_key_spki: bytes
+
+
+@dataclass(frozen=True)
+class PasskeyRegistry:
+    rp_id: str
+    origin: str
+    passkeys: tuple[Passkey, ...]
+
+    def find(self, credential_id: str) -> Passkey:
+        for passkey in self.passkeys:
+            if passkey.credential_id == credential_id:
+                return passkey
+        raise ReviewError("the approval was signed by a passkey that is not registered here")
+
+
+def load_registry(path: Path = PASSKEYS_PATH) -> PasskeyRegistry:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReviewError(f"reviewer passkeys are not readable: {exc}") from None
+    try:
+        passkeys = tuple(
+            Passkey(
+                credential_id=str(item["credential_id"]),
+                name=str(item["name"]),
+                public_key_spki=base64.b64decode(item["public_key_spki"]),
+            )
+            for item in document["passkeys"]
+        )
+        registry = PasskeyRegistry(str(document["rp_id"]), str(document["origin"]), passkeys)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise ReviewError(f"reviewer passkeys are malformed: {exc}") from None
+    if not registry.passkeys:
+        raise ReviewError("no reviewer passkey is registered; no web review can be accepted")
+    return registry
+
+
+def _verify_es256(spki_der: bytes, message: bytes, signature_der: bytes) -> bool:
+    with tempfile.TemporaryDirectory() as tmp:
+        key, sig, data = Path(tmp, "key.der"), Path(tmp, "sig.der"), Path(tmp, "data.bin")
+        key.write_bytes(spki_der)
+        sig.write_bytes(signature_der)
+        data.write_bytes(message)
+        completed = subprocess.run(
+            (
+                "openssl",
+                "dgst",
+                "-sha256",
+                "-verify",
+                str(key),
+                "-keyform",
+                "DER",
+                "-signature",
+                str(sig),
+                str(data),
+            ),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+        )
+    return completed.returncode == 0
+
+
+def verify_approval(approval: Mapping[str, Any], registry: PasskeyRegistry) -> Passkey:
+    """Return the passkey that signed `approval`, or raise `ReviewError`."""
+    if approval.get("format") != APPROVAL_FORMAT:
+        raise ReviewError(f"approval format is not {APPROVAL_FORMAT}")
+    signed = approval.get("signed")
+    assertion = approval.get("assertion")
+    if not isinstance(signed, Mapping) or not isinstance(assertion, Mapping):
+        raise ReviewError("approval has no signed payload or no assertion")
+
+    passkey = registry.find(str(assertion.get("credential_id")))
+    authenticator_data = b64url_decode(assertion.get("authenticator_data", ""))
+    client_data_json = b64url_decode(assertion.get("client_data_json", ""))
+    signature = b64url_decode(assertion.get("signature", ""))
+
+    try:
+        client_data = json.loads(client_data_json)
+    except ValueError:
+        raise ReviewError("clientDataJSON is not JSON") from None
+    if client_data.get("type") != "webauthn.get":
+        raise ReviewError("assertion is not a WebAuthn authentication")
+    if client_data.get("origin") != registry.origin:
+        raise ReviewError("assertion was made for a different origin")
+    if client_data.get("crossOrigin") is True:
+        raise ReviewError("assertion was made in a cross-origin frame")
+    expected_challenge = b64url_encode(hashlib.sha256(canonical_json(signed)).digest())
+    if client_data.get("challenge") != expected_challenge:
+        raise ReviewError("the signature does not cover these decisions")
+
+    if len(authenticator_data) < 37:
+        raise ReviewError("authenticator data is truncated")
+    if authenticator_data[:32] != hashlib.sha256(registry.rp_id.encode("utf-8")).digest():
+        raise ReviewError("assertion was made for a different relying party")
+    flags = authenticator_data[32]
+    if not flags & _FLAG_USER_PRESENT or not flags & _FLAG_USER_VERIFIED:
+        raise ReviewError("assertion lacks user presence and verification")
+
+    message = authenticator_data + hashlib.sha256(client_data_json).digest()
+    if not _verify_es256(passkey.public_key_spki, message, signature):
+        raise ReviewError("the passkey signature does not verify")
+    return passkey
+
+
+def apply_approval(
+    candidate: Mapping[str, Any],
+    approval: Mapping[str, Any],
+    manifest_path: Path,
+    registry: PasskeyRegistry,
+) -> tuple[dict[str, Any], Passkey]:
+    passkey = verify_approval(approval, registry)
+    signed = approval["signed"]
+    diff = diff_surface(candidate, manifest_path)
+    if signed.get("candidate_sha256") != diff.candidate_sha256:
+        raise ReviewError("the approval is for a different observation")
+    if signed.get("base_manifest_digest") != diff.manifest_digest:
+        raise ReviewError("the approval was made against a different committed manifest")
+    sheet = worksheet_from_signed(diff, signed)
+    document = apply_decisions(candidate, sheet, manifest_path, reviewer=passkey.name)
+    return document, passkey
+
+
+def render_record(
+    approval: Mapping[str, Any], passkey: Passkey, document: Mapping[str, Any], summary: list[str]
+) -> str:
+    signed = approval["signed"]
+    return "\n".join(
+        [
+            "# Web review: passkey-signed tool decisions",
+            "",
+            f"- Review: `{signed['review_id']}`",
+            f"- Reviewer: {passkey.name} (passkey `{passkey.credential_id}`)",
+            f"- Candidate SHA-256: `{signed['candidate_sha256']}`",
+            f"- Base manifest digest: `{signed['base_manifest_digest']}`",
+            f"- New manifest digest: `{document[FULL_MANIFEST_DIGEST_FIELD]}`",
+            "",
+            "The decisions below were signed with the reviewer's passkey (WebAuthn, user",
+            "verification required). The signed bytes are the canonical JSON of `signed`",
+            "in the companion `.approval.json`; anyone can re-verify it against",
+            "`.github/reviewer-passkeys.json` with `scripts/review_approval.py verify`.",
+            "",
+            "```",
+            *summary,
+            "```",
+            "",
+            "```json",
+            json.dumps(signed["decisions"], indent=2, ensure_ascii=False, sort_keys=True),
+            "```",
+            "",
+        ]
+    )
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="review_approval")
+    sub = parser.add_subparsers(dest="command", required=True)
+    verify = sub.add_parser("verify", help="check a signed approval against registered passkeys")
+    verify.add_argument("--approval", type=Path, required=True)
+    verify.add_argument("--passkeys", type=Path, default=PASSKEYS_PATH)
+    apply = sub.add_parser("apply", help="verify, then write the reviewed manifest and a record")
+    apply.add_argument("--candidate", type=Path, required=True)
+    apply.add_argument("--approval", type=Path, required=True)
+    apply.add_argument("--manifest", type=Path, default=PACKAGED_MANIFEST_PATH)
+    apply.add_argument("--passkeys", type=Path, default=PASSKEYS_PATH)
+    apply.add_argument("--record-dir", type=Path, required=True)
+    args = parser.parse_args(argv)
+
+    try:
+        approval = json.loads(args.approval.read_text(encoding="utf-8"))
+        registry = load_registry(args.passkeys)
+        if args.command == "verify":
+            passkey = verify_approval(approval, registry)
+            print(f"valid: signed by {passkey.name} ({passkey.credential_id})")
+            return 0
+        candidate = load_candidate(args.candidate)
+        document, passkey = apply_approval(candidate, approval, args.manifest, registry)
+        summary = summarize_apply(args.manifest, document)
+        review_id = str(approval["signed"]["review_id"])
+        if not review_id.isalnum():
+            raise ReviewError("review id must be alphanumeric")
+        args.manifest.write_text(
+            json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        args.record_dir.mkdir(parents=True, exist_ok=True)
+        (args.record_dir / f"{review_id}.md").write_text(
+            render_record(approval, passkey, document, summary), encoding="utf-8"
+        )
+        (args.record_dir / f"{review_id}.approval.json").write_text(
+            json.dumps(approval, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+        print("\n".join(summary))
+    except (ReviewError, OSError, ValueError, KeyError) as exc:
+        print(f"refused: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())

@@ -839,3 +839,59 @@ def test_public_marker_counts_risky_moves_without_names(tmp_path: Path) -> None:
     assert "widened or turned order/write-shaped: 1" in text
     assert "pending-review/" in text
     assert "get_portfolio" not in text
+
+
+def test_upload_review_sends_bundle_and_candidate_over_https(tmp_path: Path) -> None:
+    manifest_path = ROOT / "src/rh_mcp/manifests/read-manifest.json"
+    candidate = candidate_from_active()
+    candidate["tools"].append(
+        {
+            "provider_tool_name": "get_bond_quotes",
+            "description": "unreviewed",
+            "input_schema": {"type": "object", "properties": {}},
+            "output_schema": None,
+            "annotations": {"readOnlyHint": True},
+        }
+    )
+    summary = classify_candidate(candidate, manifest_path)
+    review_dir = tmp_path / "pending"
+    automation.write_private_review(
+        review_dir, write_json(tmp_path / "c.json", candidate), candidate, manifest_path, summary
+    )
+    short = summary.provider_surface_digest.split(":", 1)[1][:16]
+    token = tmp_path / "token"
+    token.write_text("secret\n")
+    token.chmod(0o600)
+    sent: list[Any] = []
+
+    class Response:
+        status = 201
+
+        def __enter__(self) -> Response:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+    def opener(request: Any, timeout: float) -> Response:
+        sent.append(request)
+        return Response()
+
+    link = automation.upload_review(
+        review_dir, short, manifest_path, "https://trading.llmat.dev", token, opener=opener
+    )
+    assert link == f"https://trading.llmat.dev/#/review/{short}"
+    (request,) = sent
+    assert request.full_url == "https://trading.llmat.dev/api/upload"
+    assert request.get_header("Authorization") == "Bearer secret"
+    body = json.loads(request.data)
+    assert body["review_id"] == short
+    assert body["bundle"]["added"][0]["name"] == "get_bond_quotes"
+
+    with pytest.raises(AutomationError, match="https"):
+        automation.upload_review(review_dir, short, manifest_path, "http://x", token, opener=opener)
+    token.chmod(0o644)
+    with pytest.raises(AutomationError, match="chmod 600"):
+        automation.upload_review(
+            review_dir, short, manifest_path, "https://trading.llmat.dev", token, opener=opener
+        )

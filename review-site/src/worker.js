@@ -1,0 +1,269 @@
+// trading.llmat.dev — web review of Robinhood tool-surface changes.
+//
+// Trust model, in one place:
+//   * Pages and /api/reviews*   — Cloudflare Access (passkey-backed login),
+//                                 re-verified here from the Access JWT.
+//   * POST /api/upload          — the probe Mac's upload token. Can only add a
+//                                 pending review; cannot read or approve.
+//   * GET  /api/ci/...          — the approval workflow's token. Read-only.
+//   * POST .../approve          — Access *and* a WebAuthn signature by a
+//                                 registered passkey over the exact decisions.
+// The site never edits the manifest. It stores the signed approval and asks
+// GitHub Actions to verify it again and open a PR.
+
+import { APP_JS, INDEX_HTML, REGISTER_JS } from "./ui.js";
+import {
+  BUNDLE_FORMAT,
+  APPROVAL_FORMAT,
+  REVIEW_ID,
+  timingSafeEqual,
+  validateDecisions,
+  verifyAccessJwt,
+  verifyAssertion,
+} from "./lib.js";
+
+const MAX_UPLOAD = 8 * 1024 * 1024;
+const MAX_APPROVAL = 256 * 1024;
+
+const SECURITY_HEADERS = {
+  "Content-Security-Policy":
+    "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  "X-Frame-Options": "DENY",
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+  "Strict-Transport-Security": "max-age=31536000; includeSubDomains",
+};
+
+function respond(body, status = 200, type = "application/json; charset=utf-8") {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  return new Response(text, { status, headers: { "Content-Type": type, ...SECURITY_HEADERS } });
+}
+
+const json = (value, status = 200) => respond(value, status);
+const fail = (status, error) => json({ error }, status);
+
+function registry(env) {
+  const parsed = JSON.parse(env.REVIEWER_PASSKEYS || "{}");
+  return {
+    rp_id: env.RP_ID,
+    origin: env.ORIGIN,
+    passkeys: Array.isArray(parsed.passkeys) ? parsed.passkeys : [],
+  };
+}
+
+function bearer(request, secret) {
+  const header = request.headers.get("Authorization") || "";
+  return Boolean(secret) && header.startsWith("Bearer ") && timingSafeEqual(header.slice(7), secret);
+}
+
+async function readJson(request, limit) {
+  const length = Number(request.headers.get("Content-Length") || "0");
+  if (length > limit) throw new Error("too large");
+  const text = await request.text();
+  if (text.length > limit) throw new Error("too large");
+  return JSON.parse(text);
+}
+
+async function getJson(env, key) {
+  const object = await env.REVIEWS.get(key);
+  return object ? object.json() : null;
+}
+
+const putJson = (env, key, value) =>
+  env.REVIEWS.put(key, JSON.stringify(value), { httpMetadata: { contentType: "application/json" } });
+
+async function requireReviewer(request, env, deps) {
+  return verifyAccessJwt(request.headers.get("Cf-Access-Jwt-Assertion"), {
+    teamDomain: env.ACCESS_TEAM_DOMAIN,
+    audience: env.ACCESS_AUD,
+    allowedEmails: String(env.ALLOWED_EMAILS || "")
+      .split(",")
+      .map((e) => e.trim().toLowerCase())
+      .filter(Boolean),
+    fetchCerts: deps.fetchCerts,
+  });
+}
+
+async function handleUpload(request, env) {
+  if (!bearer(request, env.UPLOAD_TOKEN)) return fail(401, "unauthorized");
+  let body;
+  try {
+    body = await readJson(request, MAX_UPLOAD);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const id = body?.review_id;
+  if (!REVIEW_ID.test(id || "")) return fail(400, "bad review id");
+  if (body.bundle?.format !== BUNDLE_FORMAT || body.candidate?.candidate !== true) {
+    return fail(400, "not a review bundle");
+  }
+  const status = await getJson(env, `reviews/${id}/status.json`);
+  if (status && status.state !== "pending") return fail(409, "this review was already decided");
+  await putJson(env, `reviews/${id}/bundle.json`, body.bundle);
+  await putJson(env, `reviews/${id}/candidate.json`, body.candidate);
+  await putJson(env, `reviews/${id}/status.json`, {
+    state: "pending",
+    uploaded_at: new Date().toISOString(),
+    added: body.bundle.added.length,
+    removed: body.bundle.removed.length,
+    needs_review: body.bundle.changed.filter((c) => c.needs_review).length,
+  });
+  return json({ ok: true }, 201);
+}
+
+async function handleList(env) {
+  const listed = await env.REVIEWS.list({ prefix: "reviews/", delimiter: "/" });
+  const reviews = [];
+  for (const prefix of listed.delimitedPrefixes || []) {
+    const id = prefix.split("/")[1];
+    const status = await getJson(env, `reviews/${id}/status.json`);
+    if (status) reviews.push({ id, ...status });
+  }
+  reviews.sort((a, b) => String(b.uploaded_at).localeCompare(String(a.uploaded_at)));
+  return json({ reviews });
+}
+
+async function handleApprove(request, env, id, reviewer, deps) {
+  const status = await getJson(env, `reviews/${id}/status.json`);
+  const bundle = await getJson(env, `reviews/${id}/bundle.json`);
+  if (!status || !bundle) return fail(404, "no such review");
+  if (status.state !== "pending") return fail(409, "this review was already decided");
+  let body;
+  try {
+    body = await readJson(request, MAX_APPROVAL);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const signed = body?.signed;
+  if (!signed || signed.review_id !== id) return fail(400, "signed payload is for another review");
+  const problems = validateDecisions(bundle, signed);
+  if (problems.length) return json({ error: "decisions are incomplete", problems }, 422);
+  let passkey;
+  try {
+    passkey = await verifyAssertion(signed, body.assertion, registry(env));
+  } catch (error) {
+    return fail(403, `signature rejected: ${error.message}`);
+  }
+  const approval = { format: APPROVAL_FORMAT, signed, assertion: body.assertion };
+  await putJson(env, `reviews/${id}/approval.json`, approval);
+  await putJson(env, `reviews/${id}/status.json`, {
+    ...status,
+    state: "approved",
+    approved_at: new Date().toISOString(),
+    approved_by: passkey.name,
+    access_email: reviewer,
+  });
+  return dispatch(env, id, deps);
+}
+
+// Separate from approval so a GitHub outage can be retried without re-signing.
+async function dispatch(env, id, deps) {
+  const status = await getJson(env, `reviews/${id}/status.json`);
+  if (!status || status.state !== "approved") return fail(409, "only an approved review is dispatched");
+  const result = await deps.dispatch(env, id);
+  const { dispatch_error: _previous, ...rest } = status;
+  await putJson(env, `reviews/${id}/status.json`, result.ok
+    ? { ...rest, dispatched_at: new Date().toISOString() }
+    : { ...rest, dispatch_error: result.error });
+  return result.ok
+    ? json({ ok: true, dispatched: true })
+    : json({ ok: true, dispatched: false, error: result.error }, 202);
+}
+
+async function handleCheck(request, env, id) {
+  const bundle = await getJson(env, `reviews/${id}/bundle.json`);
+  if (!bundle) return fail(404, "no such review");
+  let body;
+  try {
+    body = await readJson(request, MAX_APPROVAL);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  return json({ problems: validateDecisions(bundle, body?.signed ?? {}) });
+}
+
+export async function dispatchWorkflow(env, id) {
+  const response = await fetch(
+    `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/manifest-review-apply.yml/dispatches`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.GITHUB_DISPATCH_TOKEN}`,
+        Accept: "application/vnd.github+json",
+        "User-Agent": "rh-mcp-review-site",
+        "X-GitHub-Api-Version": "2022-11-28",
+      },
+      body: JSON.stringify({ ref: "main", inputs: { review_id: id } }),
+    },
+  );
+  return response.status === 204 ? { ok: true } : { ok: false, error: `GitHub answered ${response.status}` };
+}
+
+const certCache = new Map();
+async function fetchCerts(url) {
+  const hit = certCache.get(url);
+  if (hit && hit.until > Date.now()) return hit.value;
+  const value = await (await fetch(url)).json();
+  certCache.set(url, { value, until: Date.now() + 10 * 60 * 1000 });
+  return value;
+}
+
+export async function handle(request, env, deps = { fetchCerts, dispatch: dispatchWorkflow }) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method;
+
+  if (method === "POST" && path === "/api/upload") return handleUpload(request, env);
+
+  const ci = path.match(/^\/api\/ci\/reviews\/([0-9a-f]{16})\/(approval|candidate)$/);
+  if (ci && method === "GET") {
+    if (!bearer(request, env.CI_TOKEN)) return fail(401, "unauthorized");
+    const value = await getJson(env, `reviews/${ci[1]}/${ci[2]}.json`);
+    return value ? json(value) : fail(404, "not found");
+  }
+
+  // Everything else is the reviewer's, behind Access. A state-changing request
+  // must also come from this origin, so another site cannot ride the cookie.
+  if (method !== "GET" && request.headers.get("Origin") !== env.ORIGIN) {
+    return fail(403, "forbidden");
+  }
+  let reviewer;
+  try {
+    reviewer = await requireReviewer(request, env, deps);
+  } catch {
+    return fail(403, "forbidden");
+  }
+
+  if (method === "GET" && (path === "/" || path === "/index.html" || path === "/register")) {
+    return respond(INDEX_HTML, 200, "text/html; charset=utf-8");
+  }
+  if (method === "GET" && path === "/app.js") return respond(APP_JS, 200, "text/javascript; charset=utf-8");
+  if (method === "GET" && path === "/register.js") {
+    return respond(REGISTER_JS, 200, "text/javascript; charset=utf-8");
+  }
+  if (method === "GET" && path === "/api/config") {
+    const reg = registry(env);
+    return json({
+      reviewer,
+      rp_id: reg.rp_id,
+      credential_ids: reg.passkeys.map((p) => p.credential_id),
+    });
+  }
+  if (method === "GET" && path === "/api/reviews") return handleList(env);
+  const one = path.match(/^\/api\/reviews\/([0-9a-f]{16})(?:\/(approve|check|dispatch))?$/);
+  if (one) {
+    const [, id, action] = one;
+    if (method === "GET" && !action) {
+      const bundle = await getJson(env, `reviews/${id}/bundle.json`);
+      const status = await getJson(env, `reviews/${id}/status.json`);
+      return bundle ? json({ id, status, bundle }) : fail(404, "no such review");
+    }
+    if (method === "POST" && action === "check") return handleCheck(request, env, id);
+    if (method === "POST" && action === "approve") return handleApprove(request, env, id, reviewer, deps);
+    if (method === "POST" && action === "dispatch") return dispatch(env, id, deps);
+  }
+  return fail(404, "not found");
+}
+
+export default { fetch: (request, env) => handle(request, env) };

@@ -1,0 +1,119 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { handle } from "../src/worker.js";
+import { ORIGIN, RP_ID, bundle, goodSigned, makePasskey, sign } from "./helpers.js";
+
+const ID = "0123456789abcdef";
+
+class MemoryBucket {
+  constructor() { this.objects = new Map(); }
+  async get(key) {
+    if (!this.objects.has(key)) return null;
+    const text = this.objects.get(key);
+    return { json: async () => JSON.parse(text) };
+  }
+  async put(key, value) { this.objects.set(key, value); }
+  async list({ prefix }) {
+    const ids = new Set([...this.objects.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.split("/")[1]));
+    return { delimitedPrefixes: [...ids].map((id) => `reviews/${id}/`) };
+  }
+}
+
+async function setup() {
+  const passkey = await makePasskey();
+  const env = {
+    REVIEWS: new MemoryBucket(),
+    UPLOAD_TOKEN: "upload-secret",
+    CI_TOKEN: "ci-secret",
+    RP_ID,
+    ORIGIN,
+    REVIEWER_PASSKEYS: JSON.stringify({ passkeys: [passkey.entry] }),
+    ACCESS_TEAM_DOMAIN: "team.cloudflareaccess.com",
+    ACCESS_AUD: "aud",
+    ALLOWED_EMAILS: "owner@example.com",
+  };
+  const dispatched = [];
+  const deps = {
+    // Access verification is exercised against a real RS256 token below;
+    // here a reviewer is allowed whenever the test header is present.
+    fetchCerts: async () => ({ keys: [] }),
+    dispatch: async (_env, id) => { dispatched.push(id); return { ok: true }; },
+  };
+  return { env, deps, passkey, dispatched };
+}
+
+const req = (path, { method = "GET", body, headers = {} } = {}) =>
+  new Request("https://trading.llmat.dev" + path, {
+    method,
+    body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { "Content-Type": "application/json", ...headers },
+  });
+
+async function signedAccessToken(email = "owner@example.com") {
+  const pair = await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true, ["sign", "verify"],
+  );
+  const jwk = { ...(await crypto.subtle.exportKey("jwk", pair.publicKey)), kid: "k1" };
+  const enc = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+  const head = enc({ alg: "RS256", kid: "k1" });
+  const body = enc({ iss: "https://team.cloudflareaccess.com", aud: ["aud"], email, exp: Math.floor(Date.now() / 1000) + 600 });
+  const sig = Buffer.from(await crypto.subtle.sign("RSASSA-PKCS1-v1_5", pair.privateKey, new TextEncoder().encode(`${head}.${body}`))).toString("base64url");
+  return { token: `${head}.${body}.${sig}`, certs: { keys: [jwk] } };
+}
+
+test("the whole flow: upload, review, sign, dispatch, CI fetch", async () => {
+  const { env, deps, passkey, dispatched } = await setup();
+  const access = await signedAccessToken();
+  deps.fetchCerts = async () => access.certs;
+  const reviewer = { "Cf-Access-Jwt-Assertion": access.token };
+
+  assert.equal((await handle(req("/api/upload", { method: "POST", body: { review_id: ID, bundle: bundle(), candidate: { candidate: true } } }), env, deps)).status, 401);
+  const up = await handle(req("/api/upload", { method: "POST", headers: { Authorization: "Bearer upload-secret" }, body: { review_id: ID, bundle: bundle(), candidate: { candidate: true, tools: [] } } }), env, deps);
+  assert.equal(up.status, 201);
+
+  assert.equal((await handle(req("/api/reviews"), env, deps)).status, 403, "no Access token");
+  const list = await (await handle(req("/api/reviews", { headers: reviewer }), env, deps)).json();
+  assert.equal(list.reviews[0].id, ID);
+
+  const page = await handle(req("/", { headers: reviewer }), env, deps);
+  assert.match(page.headers.get("Content-Security-Policy"), /script-src 'self'/);
+
+  const signed = goodSigned(ID);
+  const crossSite = await handle(req(`/api/reviews/${ID}/approve`, { method: "POST", headers: { ...reviewer, Origin: "https://evil.example" }, body: { signed } }), env, deps);
+  assert.equal(crossSite.status, 403);
+
+  const tampered = structuredClone(signed);
+  tampered.decisions.added.place_bond_order.disposition = "allowed";
+  const refused = await handle(req(`/api/reviews/${ID}/approve`, { method: "POST", headers: { ...reviewer, Origin: ORIGIN }, body: { signed: tampered, assertion: await sign(passkey, tampered) } }), env, deps);
+  assert.equal(refused.status, 422);
+
+  const ok = await handle(req(`/api/reviews/${ID}/approve`, { method: "POST", headers: { ...reviewer, Origin: ORIGIN }, body: { signed, assertion: await sign(passkey, signed) } }), env, deps);
+  assert.equal(ok.status, 200);
+  assert.deepEqual(dispatched, [ID]);
+
+  const again = await handle(req(`/api/reviews/${ID}/approve`, { method: "POST", headers: { ...reviewer, Origin: ORIGIN }, body: { signed, assertion: await sign(passkey, signed) } }), env, deps);
+  assert.equal(again.status, 409);
+  const reupload = await handle(req("/api/upload", { method: "POST", headers: { Authorization: "Bearer upload-secret" }, body: { review_id: ID, bundle: bundle(), candidate: { candidate: true } } }), env, deps);
+  assert.equal(reupload.status, 409, "a decided review cannot be replaced");
+
+  assert.equal((await handle(req(`/api/ci/reviews/${ID}/approval`), env, deps)).status, 401);
+  const approval = await (await handle(req(`/api/ci/reviews/${ID}/approval`, { headers: { Authorization: "Bearer ci-secret" } }), env, deps)).json();
+  assert.equal(approval.format, "rh-mcp-review-approval/1");
+});
+
+test("Access rejects a token for another account", async () => {
+  const { env, deps } = await setup();
+  const access = await signedAccessToken("someone@example.com");
+  deps.fetchCerts = async () => access.certs;
+  const res = await handle(req("/api/reviews", { headers: { "Cf-Access-Jwt-Assertion": access.token } }), env, deps);
+  assert.equal(res.status, 403);
+});
+
+test("the upload token cannot read or approve", async () => {
+  const { env, deps } = await setup();
+  const res = await handle(req("/api/reviews", { headers: { Authorization: "Bearer upload-secret" } }), env, deps);
+  assert.equal(res.status, 403);
+  const ci = await handle(req(`/api/ci/reviews/${ID}/approval`, { headers: { Authorization: "Bearer upload-secret" } }), env, deps);
+  assert.equal(ci.status, 401);
+});

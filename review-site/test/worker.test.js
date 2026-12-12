@@ -199,3 +199,50 @@ test("the page script parses", async () => {
   writeFileSync(dir + "/app.mjs", APP_JS);
   execFileSync(process.execPath, ["--check", dir + "/app.mjs"]);
 });
+
+test("a passkey-signed permission change is stored and dispatches the permission workflow", async () => {
+  const { env, deps, passkey } = await setup();
+  env.GITHUB_REPO = "likefudan/rh-mcp";
+  const fs = await import("node:fs");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../../src/rh_mcp/manifests/read-manifest.json", import.meta.url)));
+  deps.fetchManifest = async () => manifest;
+  const calls = [];
+  deps.dispatch = async (_env, id, workflow, inputs) => { calls.push({ id, workflow, inputs }); return { ok: true }; };
+  const access = await signedAccessToken();
+  deps.fetchCerts = async () => access.certs;
+  const h = { "Cf-Access-Jwt-Assertion": access.token, Origin: ORIGIN };
+  const CH = "fedcba9876543210";
+  const signed = {
+    kind: "permission_change",
+    change_id: CH,
+    base_manifest_digest: manifest.full_manifest_digest,
+    changes: { get_equity_quotes: { disposition: "denied", rationale: "No consumer reads quotes here now." } },
+  };
+  const post = async (s, assertion) => handle(req("/api/changes", { method: "POST", headers: h, body: { signed: s, assertion } }), env, deps);
+
+  const order = structuredClone(signed);
+  order.changes = { place_equity_order: { disposition: "allowed", rationale: "x".repeat(30) } };
+  assert.equal((await post(order, await sign(passkey, order))).status, 422, "trading tools stay locked");
+  const stale = { ...signed, base_manifest_digest: "sha256:" + "0".repeat(64) };
+  assert.equal((await post(stale, await sign(passkey, stale))).status, 422);
+  const forged = await sign(passkey, { ...signed, changes: {} });
+  assert.equal((await post(signed, forged)).status, 403, "signature must cover the change");
+
+  const ok = await post(signed, await sign(passkey, signed));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(calls, [{ id: CH, workflow: "manifest-permission-apply.yml", inputs: { change_id: CH } }]);
+  assert.equal((await post(signed, await sign(passkey, signed))).status, 409, "an id is used once");
+
+  const list = await (await handle(req("/api/changes", { headers: h }), env, deps)).json();
+  assert.equal(list.changes[0].changes.get_equity_quotes, "denied");
+
+  const applyRef = "likefudan/rh-mcp/.github/workflows/manifest-permission-apply.yml@refs/heads/main";
+  const t = await githubOidcToken({ job_workflow_ref: applyRef, runner_environment: "github-hosted" });
+  deps.fetchCerts = async () => t.certs;
+  const ci = await handle(req(`/api/ci/changes/${CH}/approval`, { headers: { Authorization: `Bearer ${t.token}` } }), env, deps);
+  assert.equal(ci.status, 200);
+  assert.equal((await ci.json()).signed.change_id, CH);
+  const wrong = await githubOidcToken({ job_workflow_ref: "likefudan/rh-mcp/.github/workflows/manifest-review-apply.yml@refs/heads/main" });
+  deps.fetchCerts = async () => wrong.certs;
+  assert.equal((await handle(req(`/api/ci/changes/${CH}/approval`, { headers: { Authorization: `Bearer ${wrong.token}` } }), env, deps)).status, 401);
+});

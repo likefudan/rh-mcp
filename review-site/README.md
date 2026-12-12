@@ -1,9 +1,18 @@
 # Web review site — `trading.llmat.dev`
 
 Review new or changed Robinhood tools in a browser instead of on the probe Mac,
-and see what the gateway exposes today (`#/gateway`: every tool in the reviewed
+and manage what the gateway exposes (`#/tools`: every tool in the reviewed
 manifest on `main`, grouped as read / write-off-by-default / not exposed; read
 live from the public repository, cached 5 min, behind Access like every page).
+
+Permission changes to already-reviewed tools (open a denied tool, close an
+allowed one) are staged in the page, signed once with the passkey
+(`kind: permission_change`), and applied by
+`.github/workflows/manifest-permission-apply.yml` →
+`scripts/review_approval.py apply-permissions`, which re-checks every rule
+(trading-shaped tools never open; only `disposition` changes) and opens a PR
+for the owner's approval. Like any manifest change it takes effect after
+merge and release.
 Discovery stays on the Mac: the Robinhood token can trade, so it never leaves
 the Keychain. The site only ever sees tool **schemas**.
 

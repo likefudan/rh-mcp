@@ -335,3 +335,155 @@ def test_the_bundle_carries_what_the_page_needs() -> None:
     assert by_name["get_bond_quotes"]["category"] == "read"
     assert bundle["worksheet"]["candidate_sha256"] == bundle["candidate_sha256"]
     json.dumps(bundle)  # must be JSON-serialisable for the upload
+
+
+# ---------------------------------------------------------------------------
+# Permission changes to already-reviewed tools
+
+
+def _permission(changes: dict[str, Any], base: str | None = None) -> dict[str, Any]:
+    return {
+        "kind": "permission_change",
+        "change_id": "fedcba9876543210",
+        "base_manifest_digest": base or load_manifest_text(MANIFEST.read_text()).digest,
+        "changes": changes,
+    }
+
+
+def _registry(passkey: OpensslPasskey) -> PasskeyRegistry:
+    return PasskeyRegistry(RP_ID, ORIGIN, (review_approval.Passkey(
+        passkey.entry["credential_id"], passkey.entry["name"],
+        base64.b64decode(passkey.entry["public_key_spki"]),
+    ),))  # fmt: skip
+
+
+def test_a_signed_permission_change_closes_and_opens_tools(tmp_path: Path) -> None:
+    passkey = OpensslPasskey(tmp_path)
+    signed = _permission(
+        {
+            "get_equity_quotes": {
+                "disposition": "denied",
+                "rationale": "No consumer reads quotes from here any more.",
+            },
+            "get_sec_filing": {
+                "disposition": "allowed",
+                "rationale": "Research reads SEC filings.",
+            },
+        }
+    )
+    document, who = review_approval.apply_permission_approval(
+        _approval(signed, passkey.assert_(signed)), MANIFEST, _registry(passkey)
+    )
+    assert who.name == "Owner"
+    by = {e["capability"]: e for e in document["entries"]}
+    assert by["get_equity_quotes"]["disposition"] == "denied"
+    assert by["get_sec_filing"]["disposition"] == "allowed"
+    assert "Denied on web review" in by["get_equity_quotes"]["rationale"]
+    before = load_manifest_text(MANIFEST.read_text())
+    reloaded = load_manifest_text(json.dumps(document))
+    assert reloaded.digest != before.digest
+    assert (
+        document["provider_surface_digest"]
+        == json.loads(MANIFEST.read_text())["provider_surface_digest"]
+    )
+    untouched = {e.provider_tool_name: e for e in before.entries}
+    for e in reloaded.entries:
+        assert e.mutates == untouched[e.provider_tool_name].mutates
+        assert e.schema_digest == untouched[e.provider_tool_name].schema_digest
+
+
+@pytest.mark.parametrize(
+    ("changes", "problem"),
+    [
+        ({"place_equity_order": {"disposition": "allowed", "rationale": "x" * 30}}, "trading"),
+        ({"cancel_crypto_order": {"disposition": "allowed", "rationale": "x" * 30}}, "trading"),
+        ({"get_sec_filing": {"disposition": "allowed", "rationale": "short"}}, "rationale"),
+        ({"get_accounts": {"disposition": "allowed", "rationale": "x" * 30}}, "already allowed"),
+        ({"no_such_tool": {"disposition": "denied", "rationale": "x" * 30}}, "no such"),
+        ({"get_accounts": {"disposition": "maybe", "rationale": "x" * 30}}, "disposition"),
+        ({}, "names no tools"),
+    ],
+)
+def test_permission_change_rules(tmp_path: Path, changes: dict[str, Any], problem: str) -> None:
+    passkey = OpensslPasskey(tmp_path)
+    signed = _permission(changes)
+    with pytest.raises(ReviewError, match=problem):
+        review_approval.apply_permission_approval(
+            _approval(signed, passkey.assert_(signed)), MANIFEST, _registry(passkey)
+        )
+
+
+def test_permission_change_and_review_cannot_stand_in_for_each_other(tmp_path: Path) -> None:
+    passkey = OpensslPasskey(tmp_path)
+    stale = _permission(
+        {"get_accounts": {"disposition": "denied", "rationale": "x" * 30}},
+        base="sha256:" + "0" * 64,
+    )
+    with pytest.raises(ReviewError, match="different committed manifest"):
+        review_approval.apply_permission_approval(
+            _approval(stale, passkey.assert_(stale)), MANIFEST, _registry(passkey)
+        )
+    perm = _permission({"get_accounts": {"disposition": "denied", "rationale": "x" * 30}})
+    with pytest.raises(ReviewError, match="not a tool review"):
+        apply_approval(
+            _candidate(), _approval(perm, passkey.assert_(perm)), MANIFEST, _registry(passkey)
+        )
+    review = _signed(_candidate())
+    with pytest.raises(ReviewError, match="not a permission change"):
+        review_approval.apply_permission_approval(
+            _approval(review, passkey.assert_(review)), MANIFEST, _registry(passkey)
+        )
+
+
+def test_cli_apply_permissions_writes_manifest_and_record(tmp_path: Path) -> None:
+    passkey = OpensslPasskey(tmp_path)
+    signed = _permission(
+        {"get_equity_quotes": {"disposition": "denied", "rationale": "Not used | any more."}}
+    )
+    (tmp_path / "approval.json").write_text(json.dumps(_approval(signed, passkey.assert_(signed))))
+    (tmp_path / "passkeys.json").write_text(
+        json.dumps({"rp_id": RP_ID, "origin": ORIGIN, "passkeys": [passkey.entry]})
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(MANIFEST.read_text())
+    records = tmp_path / "records"
+    code = review_approval.main(
+        [
+            "apply-permissions",
+            "--approval", str(tmp_path / "approval.json"),
+            "--manifest", str(manifest),
+            "--passkeys", str(tmp_path / "passkeys.json"),
+            "--record-dir", str(records),
+        ]
+    )  # fmt: skip
+    assert code == 0
+    record = (records / "perm-fedcba9876543210.md").read_text()
+    assert "`get_equity_quotes` | denied | Not used \\| any more." in record
+    assert (
+        load_manifest_text(manifest.read_text()).digest
+        != load_manifest_text(MANIFEST.read_text()).digest
+    )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_the_site_locks_every_tool_python_would_refuse_to_open() -> None:
+    """The page's trading lock is only a hint, but it must not offer what apply refuses."""
+    from tool_review import CATEGORY_TRADING, classify_tool
+
+    script = (
+        "import('" + (ROOT / "review-site/src/lib.js").as_uri() + "').then((m) => {"
+        "const names = JSON.parse(require('fs').readFileSync(0, 'utf8'));"
+        "console.log(JSON.stringify(names.filter((n) => m.tradingLocked(n))));})"
+    )
+    entries = json.loads(MANIFEST.read_text())["entries"]
+    names = [e["provider_tool_name"] for e in entries]
+    out = subprocess.run(
+        ("node", "-e", script), input=json.dumps(names), capture_output=True, text=True, check=True
+    )
+    locked = set(json.loads(out.stdout))
+    for e in entries:
+        c = classify_tool(
+            e["provider_tool_name"], e["input_schema"], e["annotations"], e["description"]
+        )
+        if c.category == CATEGORY_TRADING:
+            assert e["provider_tool_name"] in locked, e["provider_tool_name"]

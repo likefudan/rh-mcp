@@ -259,7 +259,9 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
   let reviewer;
   try {
     reviewer = await requireReviewer(request, env, deps);
-  } catch {
+  } catch (error) {
+    // The reason goes to the Worker log only, never to the caller.
+    console.warn(`reviewer refused: ${error.message}`);
     return fail(403, "forbidden");
   }
 

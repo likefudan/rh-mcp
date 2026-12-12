@@ -45,8 +45,10 @@ sys.path.insert(0, str(REPO_ROOT / "src"))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 from tool_review import (  # noqa: E402
+    PERMISSION_CHANGE_KIND,
     ReviewError,
     apply_decisions,
+    apply_permission_change,
     diff_surface,
     load_candidate,
     summarize_apply,
@@ -198,6 +200,8 @@ def apply_approval(
 ) -> tuple[dict[str, Any], Passkey]:
     passkey = verify_approval(approval, registry)
     signed = approval["signed"]
+    if "kind" in signed:
+        raise ReviewError("this approval is not a tool review")
     diff = diff_surface(candidate, manifest_path)
     if signed.get("candidate_sha256") != diff.candidate_sha256:
         raise ReviewError("the approval is for a different observation")
@@ -206,6 +210,41 @@ def apply_approval(
     sheet = worksheet_from_signed(diff, signed)
     document = apply_decisions(candidate, sheet, manifest_path, reviewer=passkey.name)
     return document, passkey
+
+
+def apply_permission_approval(
+    approval: Mapping[str, Any], manifest_path: Path, registry: PasskeyRegistry
+) -> tuple[dict[str, Any], Passkey]:
+    passkey = verify_approval(approval, registry)
+    signed = approval["signed"]
+    if signed.get("kind") != PERMISSION_CHANGE_KIND:
+        raise ReviewError("this approval is not a permission change")
+    return apply_permission_change(manifest_path, signed, reviewer=passkey.name), passkey
+
+
+def render_permission_record(
+    approval: Mapping[str, Any], passkey: Passkey, document: Mapping[str, Any], summary: list[str]
+) -> str:
+    signed = approval["signed"]
+    lines = [
+        "# Web review: passkey-signed permission change",
+        "",
+        f"- Change: `{signed['change_id']}`",
+        f"- Reviewer: {passkey.name} (passkey `{passkey.credential_id}`)",
+        f"- Base manifest digest: `{signed['base_manifest_digest']}`",
+        f"- New manifest digest: `{document[FULL_MANIFEST_DIGEST_FIELD]}`",
+        "",
+        "Only `disposition` changes; schemas and `mutates` are untouched. Re-verify the",
+        "signature with `scripts/review_approval.py verify` against",
+        "`.github/reviewer-passkeys.json`.",
+        "",
+        "| Tool | Now | Reason |",
+        "|---|---|---|",
+    ]
+    for name, change in sorted(signed["changes"].items()):
+        reason = str(change["rationale"]).strip().replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| `{name}` | {change['disposition']} | {reason} |")
+    return "\n".join([*lines, "", "```", *summary, "```", ""])
 
 
 def render_record(
@@ -239,6 +278,24 @@ def render_record(
     )
 
 
+def _write_outputs(
+    args: argparse.Namespace,
+    document: Mapping[str, Any],
+    record_name: str,
+    record: str,
+    approval: Mapping[str, Any],
+) -> None:
+    args.manifest.write_text(
+        json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    args.record_dir.mkdir(parents=True, exist_ok=True)
+    (args.record_dir / f"{record_name}.md").write_text(record, encoding="utf-8")
+    (args.record_dir / f"{record_name}.approval.json").write_text(
+        json.dumps(approval, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="review_approval")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -251,6 +308,13 @@ def main(argv: list[str] | None = None) -> int:
     apply.add_argument("--manifest", type=Path, default=PACKAGED_MANIFEST_PATH)
     apply.add_argument("--passkeys", type=Path, default=PASSKEYS_PATH)
     apply.add_argument("--record-dir", type=Path, required=True)
+    perm = sub.add_parser(
+        "apply-permissions", help="verify, then write a manifest with changed permissions"
+    )
+    perm.add_argument("--approval", type=Path, required=True)
+    perm.add_argument("--manifest", type=Path, default=PACKAGED_MANIFEST_PATH)
+    perm.add_argument("--passkeys", type=Path, default=PASSKEYS_PATH)
+    perm.add_argument("--record-dir", type=Path, required=True)
     args = parser.parse_args(argv)
 
     try:
@@ -259,6 +323,16 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "verify":
             passkey = verify_approval(approval, registry)
             print(f"valid: signed by {passkey.name} ({passkey.credential_id})")
+            return 0
+        if args.command == "apply-permissions":
+            document, passkey = apply_permission_approval(approval, args.manifest, registry)
+            summary = summarize_apply(args.manifest, document)
+            change_id = str(approval["signed"]["change_id"])
+            if not (len(change_id) == 16 and all(c in "0123456789abcdef" for c in change_id)):
+                raise ReviewError("change id must be 16 lowercase hex characters")
+            record = render_permission_record(approval, passkey, document, summary)
+            _write_outputs(args, document, f"perm-{change_id}", record, approval)
+            print("\n".join(summary))
             return 0
         candidate = load_candidate(args.candidate)
         document, passkey = apply_approval(candidate, approval, args.manifest, registry)

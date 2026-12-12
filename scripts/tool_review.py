@@ -1120,3 +1120,116 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(main())
+
+
+# ---------------------------------------------------------------------------
+# Permission changes to tools that are already reviewed
+#
+# The web review site can also open or close a tool the manifest already
+# knows. Nothing about the tool itself changes — not its schema, not whether
+# it mutates — only `disposition`, with the reason appended to the rationale.
+# Opening a tool is held to the same rules as allowing a new one.
+
+PERMISSION_CHANGE_KIND = "permission_change"
+
+
+def validate_permission_change(manifest_path: Path, signed: Mapping[str, Any]) -> list[str]:
+    """Problems with a signed permission change, or an empty list."""
+    problems: list[str] = []
+    if signed.get("kind") != PERMISSION_CHANGE_KIND:
+        return ["this is not a permission change"]
+    previous = load_manifest_file(manifest_path)
+    _require(
+        signed.get("base_manifest_digest") == previous.digest,
+        "the change was made against a different committed manifest",
+        problems,
+    )
+    changes = signed.get("changes")
+    if not isinstance(changes, Mapping) or not changes:
+        return [*problems, "the change names no tools"]
+    by_capability = {
+        entry.capability or entry.provider_tool_name: entry for entry in previous.entries
+    }
+    for capability, change in changes.items():
+        prefix = f"changes.{capability}"
+        entry = by_capability.get(capability)
+        if entry is None or not isinstance(change, Mapping):
+            problems.append(f"{prefix}: no such reviewed tool")
+            continue
+        disposition = change.get("disposition")
+        if disposition not in {"allowed", "denied"}:
+            problems.append(f"{prefix}: disposition must be allowed or denied")
+            continue
+        _require(
+            disposition != entry.disposition,
+            f"{prefix}: the tool is already {entry.disposition}",
+            problems,
+        )
+        rationale = change.get("rationale")
+        _require(
+            isinstance(rationale, str) and len(rationale.strip()) >= 20,
+            f"{prefix}: write a rationale (at least 20 characters)",
+            problems,
+        )
+        if disposition == "allowed":
+            c = classify_tool(
+                entry.provider_tool_name,
+                entry.input_schema,
+                entry.annotations,
+                entry.description,
+            )
+            _require(
+                c.category != CATEGORY_TRADING,
+                f"{prefix}: trading-shaped tools cannot be allowed",
+                problems,
+            )
+            _require(
+                not ("READ_ONLY_HINT_CONFLICT" in c.flags and not entry.mutates),
+                f"{prefix}: reviewed as non-mutating although its shape says it writes",
+                problems,
+            )
+            if c.category in {CATEGORY_MUTATION, CATEGORY_ACCOUNT_CONTROL, CATEGORY_UNKNOWN}:
+                _require(
+                    entry.mutates,
+                    f"{prefix}: a write-shaped tool is recorded with mutates=false",
+                    problems,
+                )
+    return problems
+
+
+def apply_permission_change(
+    manifest_path: Path,
+    signed: Mapping[str, Any],
+    *,
+    reviewer: str,
+    reviewed_at: str | None = None,
+) -> dict[str, Any]:
+    """Return the manifest with the signed permission changes applied."""
+    problems = validate_permission_change(manifest_path, signed)
+    if problems:
+        raise ReviewError("permission change refused:\n  " + "\n  ".join(problems))
+    if not reviewer.strip():
+        raise ReviewError("a reviewer name is required")
+    document = json.loads(Path(manifest_path).read_text(encoding="utf-8"))
+    when = reviewed_at or datetime.now(UTC).isoformat()
+    changes = signed["changes"]
+    for entry in document["entries"]:
+        change = changes.get(entry.get("capability") or entry["provider_tool_name"])
+        if change is None:
+            continue
+        verb = "Allowed" if change["disposition"] == "allowed" else "Denied"
+        entry["disposition"] = change["disposition"]
+        entry["rationale"] = (
+            f"{entry['rationale']} {verb} on web review {when[:10]}: {change['rationale'].strip()}"
+        )
+    document["manifest_version"] = _next_version(document["manifest_version"], when)
+    document["reviewer"] = {"name": reviewer.strip(), "reviewed_at": when}
+    document.pop(FULL_MANIFEST_DIGEST_FIELD, None)
+    document[FULL_MANIFEST_DIGEST_FIELD] = compute_full_manifest_digest(document)
+    try:
+        reloaded = load_manifest_text(json.dumps(document))
+    except GatewayError as exc:
+        raise ReviewError(f"the changed manifest does not load: {exc.message}") from None
+    if reloaded.digest != document[FULL_MANIFEST_DIGEST_FIELD]:  # pragma: no cover
+        raise ReviewError("the changed manifest does not reload to its own digest")
+    return document

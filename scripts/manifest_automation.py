@@ -477,9 +477,8 @@ def upload_review(
     Outside Actions, or as a fallback, a token file on this Mac (0600) is used;
     either way the credential-bearing job still receives no repository secret.
     It can only *add* a pending review; it cannot approve, read approvals, or
-    reach GitHub. The candidate
-    travels with the bundle because the approval workflow needs it after the
-    one-day encrypted Actions artifact has expired.
+    reach GitHub. The candidate travels with the bundle because the approval
+    workflow needs it after the one-day encrypted Actions artifact has expired.
     """
     import urllib.request
 

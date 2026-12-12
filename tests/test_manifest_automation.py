@@ -841,7 +841,12 @@ def test_public_marker_counts_risky_moves_without_names(tmp_path: Path) -> None:
     assert "get_portfolio" not in text
 
 
-def test_upload_review_sends_bundle_and_candidate_over_https(tmp_path: Path) -> None:
+def test_upload_review_sends_bundle_and_candidate_over_https(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Outside Actions: the token file is used.
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_URL", raising=False)
+    monkeypatch.delenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN", raising=False)
     manifest_path = ROOT / "src/rh_mcp/manifests/read-manifest.json"
     candidate = candidate_from_active()
     candidate["tools"].append(

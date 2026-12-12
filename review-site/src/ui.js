@@ -71,6 +71,7 @@ async function showList() {
   const { reviews } = await api("/api/reviews");
   if (location.pathname === "/register") return showRegister();
   app.replaceChildren(
+    nav("review"),
     el("h1", {}, "Robinhood 工具变更审核"),
     el("p", {}, el("a", { href: "/register" }, "注册审核 passkey")),
     reviews.length
@@ -83,6 +84,61 @@ async function showList() {
             r.dispatch_error ? el("div", { class: "warn" }, "触发 GitHub 失败：" + r.dispatch_error) : null))
       : el("p", { class: "muted" }, "没有待审核的变更。"),
   );
+}
+
+function nav(current) {
+  const link = (key, href, text) => key === current ? el("strong", {}, text) : el("a", { href }, text);
+  return el("div", { class: "row muted" }, link("gateway", "#/gateway", "网关现有能力"), "·", link("review", "#/", "待审核变更"));
+}
+
+const GATEWAY_GROUPS = [
+  ["read", "可用 · 只读", "ok", "默认开启。只读取数据，不改变账户里的任何东西。"],
+  ["write", "可用 · 写入（默认关闭）", "", "只改自选列表、保存的筛选等，不涉及交易。默认关闭，只有调用方在 Python API 里显式设置 allow_mutations=True 才能用。"],
+  ["denied", "不开放", "warn", "网关拒绝调用，任何设置都打不开。包括所有下单、撤单、行权等交易功能。"],
+];
+
+function firstSentence(text) {
+  const cut = text.search(/[.!?](\\s|$)/);
+  return cut > 0 ? text.slice(0, cut + 1) : text;
+}
+
+async function showGateway() {
+  const g = await api("/api/gateway");
+  const search = el("input", { type: "search", placeholder: "搜索工具名或说明", style: "width:100%;font:inherit;padding:6px" });
+  const body = el("div");
+  function render() {
+    const q = search.value.trim().toLowerCase();
+    const match = (t) => !q || t.name.toLowerCase().includes(q) || t.description.toLowerCase().includes(q) || t.rationale.toLowerCase().includes(q);
+    body.replaceChildren(...GATEWAY_GROUPS.map(([state, title, cls, note]) => {
+      const tools = g.tools.filter((t) => t.state === state && match(t));
+      return el("section", {},
+        el("h2", { class: cls }, title + "（" + tools.length + "）"),
+        el("p", { class: "muted" }, note),
+        tools.map((t) => el("details", { class: "card" },
+          el("summary", {}, el("strong", {}, t.name),
+            t.provider_name !== t.name ? el("span", { class: "muted" }, "（Robinhood 名：" + t.provider_name + "）") : null,
+            el("div", { class: "muted" }, firstSentence(t.description))),
+          el("p", {}, t.description),
+          el("p", {}, el("strong", {}, "审核理由："), t.rationale),
+          t.arguments.length
+            ? el("div", { class: "muted" }, "参数：", t.arguments.map((a) => el("span", { class: "tag" }, a.name + (a.required ? " *" : ""))))
+            : el("div", { class: "muted" }, "无参数"),
+          el("div", { class: "muted" }, "Robinhood 标注只读：" + (t.read_only_hint ? "是" : "否")))));
+    }));
+  }
+  search.addEventListener("input", render);
+  app.replaceChildren(
+    nav("gateway"),
+    el("h1", {}, "rh-mcp 网关现有能力"),
+    el("p", {}, "共 " + g.counts.total + " 个 Robinhood 工具：",
+      el("span", { class: "ok" }, g.counts.read + " 个只读可用"), "，",
+      g.counts.write + " 个写入（默认关闭），",
+      el("span", { class: "warn" }, g.counts.denied + " 个不开放"), "。"),
+    el("p", { class: "muted" }, "来源：仓库 main 分支上已审核的 manifest " + g.manifest_version + "，审核于 " + String(g.reviewed_at).slice(0, 10) + "。digest " + g.full_manifest_digest),
+    search,
+    body,
+  );
+  render();
 }
 
 function schemaChangeList(changes) {
@@ -238,6 +294,7 @@ async function showReview(id) {
 async function route() {
   try {
     if (location.pathname === "/register") return showRegister();
+    if (location.hash === "#/gateway") return await showGateway();
     const match = location.hash.match(/^#\\/review\\/([0-9a-f]{16})$/);
     if (match) return await showReview(match[1]);
     return await showList();

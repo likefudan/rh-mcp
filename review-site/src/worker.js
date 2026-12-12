@@ -21,6 +21,7 @@ import {
   verifyAccessJwt,
   verifyAssertion,
   verifyGithubOidc,
+  gatewaySummary,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
@@ -235,7 +236,16 @@ async function fetchCerts(url) {
   return value;
 }
 
-export async function handle(request, env, deps = { fetchCerts, dispatch: dispatchWorkflow }) {
+// The reviewed manifest on main is the source of truth for what the gateway
+// exposes; read it from the public repository, cached at the edge for 5 min.
+export async function fetchManifest(env) {
+  const url = `https://raw.githubusercontent.com/${env.GITHUB_REPO}/main/src/rh_mcp/manifests/read-manifest.json`;
+  const response = await fetch(url, { cf: { cacheTtl: 300, cacheEverything: true } });
+  if (!response.ok) throw new Error(`GitHub answered ${response.status}`);
+  return response.json();
+}
+
+export async function handle(request, env, deps = { fetchCerts, dispatch: dispatchWorkflow, fetchManifest }) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
@@ -281,6 +291,14 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
     });
   }
   if (method === "GET" && path === "/api/reviews") return handleList(env);
+  if (method === "GET" && path === "/api/gateway") {
+    try {
+      return json(gatewaySummary(await deps.fetchManifest(env)));
+    } catch (error) {
+      console.warn(`gateway manifest unavailable: ${error.message}`);
+      return fail(502, "could not read the reviewed manifest from GitHub");
+    }
+  }
   const one = path.match(/^\/api\/reviews\/([0-9a-f]{16})(?:\/(approve|check|dispatch))?$/);
   if (one) {
     const [, id, action] = one;

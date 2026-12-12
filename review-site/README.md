@@ -1,6 +1,9 @@
 # Web review site — `trading.llmat.dev`
 
-Review new or changed Robinhood tools in a browser instead of on the probe Mac.
+Review new or changed Robinhood tools in a browser instead of on the probe Mac,
+and see what the gateway exposes today (`#/gateway`: every tool in the reviewed
+manifest on `main`, grouped as read / write-off-by-default / not exposed; read
+live from the public repository, cached 5 min, behind Access like every page).
 Discovery stays on the Mac: the Robinhood token can trade, so it never leaves
 the Keychain. The site only ever sees tool **schemas**.
 

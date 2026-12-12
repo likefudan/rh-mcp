@@ -22,6 +22,7 @@ import {
   verifyAssertion,
   verifyGithubOidc,
   gatewaySummary,
+  validatePermissionChange,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
@@ -184,6 +185,69 @@ async function handleApprove(request, env, id, reviewer, deps) {
   return dispatch(env, id, deps);
 }
 
+const PERMISSION_WORKFLOW = "manifest-permission-apply.yml";
+
+async function handlePermissionChange(request, env, reviewer, deps) {
+  let body;
+  try {
+    body = await readJson(request, MAX_APPROVAL);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const signed = body?.signed;
+  let summary;
+  try {
+    summary = gatewaySummary(await deps.fetchManifest(env));
+  } catch {
+    return fail(502, "could not read the reviewed manifest from GitHub");
+  }
+  const problems = validatePermissionChange(summary, signed);
+  if (problems.length) return json({ error: "the change is not acceptable", problems }, 422);
+  const id = signed.change_id;
+  if (await getJson(env, `changes/${id}/status.json`)) return fail(409, "this change id was already used");
+  let passkey;
+  try {
+    passkey = await verifyAssertion(signed, body.assertion, registry(env));
+  } catch (error) {
+    return fail(403, `signature rejected: ${error.message}`);
+  }
+  await putJson(env, `changes/${id}/approval.json`, { format: APPROVAL_FORMAT, signed, assertion: body.assertion });
+  await putJson(env, `changes/${id}/status.json`, {
+    state: "approved",
+    approved_at: new Date().toISOString(),
+    approved_by: passkey.name,
+    access_email: reviewer,
+    base_manifest_version: summary.manifest_version,
+    changes: Object.fromEntries(Object.entries(signed.changes).map(([n, c]) => [n, c.disposition])),
+  });
+  return dispatchChange(env, id, deps);
+}
+
+async function dispatchChange(env, id, deps) {
+  const status = await getJson(env, `changes/${id}/status.json`);
+  if (!status) return fail(404, "no such change");
+  const result = await deps.dispatch(env, id, PERMISSION_WORKFLOW, { change_id: id });
+  const { dispatch_error: _previous, ...rest } = status;
+  await putJson(env, `changes/${id}/status.json`, result.ok
+    ? { ...rest, dispatched_at: new Date().toISOString() }
+    : { ...rest, dispatch_error: result.error });
+  return result.ok
+    ? json({ ok: true, dispatched: true, id })
+    : json({ ok: true, dispatched: false, id, error: result.error }, 202);
+}
+
+async function handleChangeList(env) {
+  const listed = await env.REVIEWS.list({ prefix: "changes/", delimiter: "/" });
+  const changes = [];
+  for (const prefix of listed.delimitedPrefixes || []) {
+    const id = prefix.split("/")[1];
+    const status = await getJson(env, `changes/${id}/status.json`);
+    if (status) changes.push({ id, ...status });
+  }
+  changes.sort((a, b) => String(b.approved_at).localeCompare(String(a.approved_at)));
+  return json({ changes });
+}
+
 // Separate from approval so a GitHub outage can be retried without re-signing.
 async function dispatch(env, id, deps) {
   const status = await getJson(env, `reviews/${id}/status.json`);
@@ -210,9 +274,9 @@ async function handleCheck(request, env, id) {
   return json({ problems: validateDecisions(bundle, body?.signed ?? {}) });
 }
 
-export async function dispatchWorkflow(env, id) {
+export async function dispatchWorkflow(env, id, workflow = "manifest-review-apply.yml", inputs = { review_id: id }) {
   const response = await fetch(
-    `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/manifest-review-apply.yml/dispatches`,
+    `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${workflow}/dispatches`,
     {
       method: "POST",
       headers: {
@@ -221,7 +285,7 @@ export async function dispatchWorkflow(env, id) {
         "User-Agent": "rh-mcp-review-site",
         "X-GitHub-Api-Version": "2022-11-28",
       },
-      body: JSON.stringify({ ref: "main", inputs: { review_id: id } }),
+      body: JSON.stringify({ ref: "main", inputs }),
     },
   );
   return response.status === 204 ? { ok: true } : { ok: false, error: `GitHub answered ${response.status}` };
@@ -261,6 +325,15 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
     return value ? json(value) : fail(404, "not found");
   }
 
+  const ciChange = path.match(/^\/api\/ci\/changes\/([0-9a-f]{16})\/approval$/);
+  if (ciChange && method === "GET") {
+    if (!bearer(request, env.CI_TOKEN) && !(await githubJob(request, env, deps, PERMISSION_WORKFLOW, false))) {
+      return fail(401, "unauthorized");
+    }
+    const value = await getJson(env, `changes/${ciChange[1]}/approval.json`);
+    return value ? json(value) : fail(404, "not found");
+  }
+
   // Everything else is the reviewer's, behind Access. A state-changing request
   // must also come from this origin, so another site cannot ride the cookie.
   if (method !== "GET" && request.headers.get("Origin") !== env.ORIGIN) {
@@ -291,6 +364,10 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
     });
   }
   if (method === "GET" && path === "/api/reviews") return handleList(env);
+  if (method === "GET" && path === "/api/changes") return handleChangeList(env);
+  if (method === "POST" && path === "/api/changes") return handlePermissionChange(request, env, reviewer, deps);
+  const change = path.match(/^\/api\/changes\/([0-9a-f]{16})\/dispatch$/);
+  if (change && method === "POST") return dispatchChange(env, change[1], deps);
   if (method === "GET" && path === "/api/gateway") {
     try {
       return json(gatewaySummary(await deps.fetchManifest(env)));

@@ -239,28 +239,77 @@ export async function verifyGithubOidc(token, { audience, repository, workflow, 
 
 // The gateway overview: what rh-mcp exposes today, from the reviewed manifest
 // on main. Only the fields a reader needs; schemas shrink to argument names.
+
+export const PERMISSION_CHANGE_KIND = "permission_change";
+
+// The reads ainvest projects (ainvest/src: its rh-mcp read projection). Closing
+// one breaks the matching ainvest feature, so the page warns before you do.
+export const AINVEST_USES = new Set([
+  "get_accounts", "get_portfolio", "get_equity_positions", "get_equity_orders",
+  "get_equity_quotes", "get_equity_price_book", "get_equity_historicals",
+  "get_equity_fundamentals", "get_equity_tradability", "get_financials",
+]);
+
+// A hint for the page only. The authority is `tool_review.classify_tool` and
+// `rh_mcp.trading_floor`, which run again in GitHub Actions.
+const TRADING_TOKENS = new Set(["order", "orders", "exercise", "trade", "buy", "sell", "transfer", "withdraw", "deposit"]);
+export function tradingLocked(name) {
+  const tokens = String(name).toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const verb = tokens[0];
+  if (["get", "list", "search"].includes(verb)) return false;
+  return tokens.some((t) => TRADING_TOKENS.has(t));
+}
+
 export function gatewaySummary(manifest) {
   const tools = (manifest.entries || []).map((e) => {
     const props = e.input_schema && typeof e.input_schema === "object" ? e.input_schema.properties || {} : {};
     const required = new Set(Array.isArray(e.input_schema?.required) ? e.input_schema.required : []);
-    const state = e.disposition !== "allowed" ? "denied" : e.mutates ? "write" : "read";
+    const name = String(e.capability || e.provider_tool_name);
+    const allowed = e.disposition === "allowed";
     return {
-      name: String(e.capability || e.provider_tool_name),
+      name,
       provider_name: String(e.provider_tool_name),
-      state,
+      allowed,
+      mutates: e.mutates === true,
+      state: !allowed ? "denied" : e.mutates ? "write" : "read",
+      locked: !allowed && tradingLocked(e.provider_tool_name),
+      used_by: AINVEST_USES.has(name) ? ["ainvest"] : [],
       read_only_hint: e.annotations?.readOnlyHint === true,
       description: String(e.description || ""),
       rationale: String(e.rationale || ""),
-      arguments: Object.keys(props).sort().map((name) => ({ name, required: required.has(name) })),
+      arguments: Object.keys(props).sort().map((arg) => ({ name: arg, required: required.has(arg) })),
     };
   }).sort((a, b) => a.name.localeCompare(b.name));
   const count = (s) => tools.filter((t) => t.state === s).length;
   return {
     manifest_version: manifest.manifest_version,
     reviewed_at: manifest.reviewer?.reviewed_at ?? null,
+    reviewer: manifest.reviewer?.name ?? null,
     observed_at: manifest.observed_at ?? null,
     full_manifest_digest: manifest.full_manifest_digest ?? null,
-    counts: { total: tools.length, read: count("read"), write: count("write"), denied: count("denied") },
+    counts: { total: tools.length, read: count("read"), write: count("write"), denied: count("denied"), locked: tools.filter((t) => t.locked).length },
     tools,
   };
+}
+
+// Mirrors `tool_review.validate_permission_change`, which is the authority.
+export function validatePermissionChange(summary, signed) {
+  const problems = [];
+  const need = (ok, message) => ok || problems.push(message);
+  if (signed?.kind !== PERMISSION_CHANGE_KIND) return ["this is not a permission change"];
+  need(REVIEW_ID.test(signed.change_id || ""), "change id must be 16 hex characters");
+  need(signed.base_manifest_digest === summary.full_manifest_digest, "the change was made against a different manifest; reload the page");
+  const changes = signed.changes;
+  if (!changes || typeof changes !== "object" || !Object.keys(changes).length) return [...problems, "the change names no tools"];
+  const byName = new Map(summary.tools.map((t) => [t.name, t]));
+  for (const [name, change] of Object.entries(changes)) {
+    const at = `changes.${name}`;
+    const tool = byName.get(name);
+    if (!tool) { problems.push(`${at}: no such reviewed tool`); continue; }
+    need(change?.disposition === "allowed" || change?.disposition === "denied", `${at}: choose allowed or denied`);
+    need((change?.disposition === "allowed") !== tool.allowed, `${at}: the tool is already ${tool.allowed ? "allowed" : "denied"}`);
+    need(typeof change?.rationale === "string" && change.rationale.trim().length >= MIN_RATIONALE, `${at}: write a rationale (at least ${MIN_RATIONALE} characters)`);
+    if (change?.disposition === "allowed") need(!tool.locked, `${at}: trading-shaped tools cannot be allowed`);
+  }
+  return problems;
 }

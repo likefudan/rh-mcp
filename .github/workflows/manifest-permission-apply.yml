@@ -8,8 +8,13 @@ run-name: Apply permission change ${{ inputs.change_id }}
 # run again before a manifest is written. `--reseal` then updates everything a
 # release pins (test digest and tables, README/DESIGN markers, CHANGELOG,
 # patch version), so the PR has the same shape as an hourly refresh and, once
-# merged, `auto-release.yml` tags and publishes it. Branch protection decides
-# whether merging needs the owner's GitHub approval.
+# merged, `auto-release.yml` tags and publishes it.
+#
+# The owner decided (2026-12-12) that the passkey signature is the approval:
+# once the signature verified and the release files resealed cleanly, this job
+# approves the PR as github-actions and turns on auto-merge, so it merges when
+# the required checks pass. Hourly provider refreshes are not affected; they
+# still wait for the owner's review. If resealing failed, nothing is approved.
 on:
   workflow_dispatch:
     inputs:
@@ -32,6 +37,7 @@ jobs:
     permissions:
       contents: read
       id-token: write  # proves to the review site which workflow is asking
+      pull-requests: write  # the passkey signature stands in for the GitHub approval
     steps:
       - name: Refuse a malformed change id
         env:
@@ -105,3 +111,21 @@ jobs:
           gh pr create --base main --head "$branch" \
             --title "Permission change $CHANGE_ID: Robinhood tool access" \
             --body-file "manifest-reviews/perm-$CHANGE_ID.md"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+        id: pr
+
+      - name: Approve and auto-merge (the passkey signature is the approval)
+        if: ${{ steps.pr.outputs.branch != '' }}
+        env:
+          APPROVER_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app.outputs.token }}
+          CHANGE_ID: ${{ inputs.change_id }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          if grep -q "Not re-pinned automatically" "manifest-reviews/perm-$CHANGE_ID.md"; then
+            echo "::warning::release files were not resealed; leaving the PR for the owner"
+            exit 0
+          fi
+          GH_TOKEN="$APPROVER_TOKEN" gh pr review "$BRANCH" --approve \
+            --body "Passkey signature on change $CHANGE_ID verified against .github/reviewer-passkeys.json on main; release files resealed. Merging when required checks pass."
+          GH_TOKEN="$BOT_TOKEN" gh pr merge "$BRANCH" --auto --squash

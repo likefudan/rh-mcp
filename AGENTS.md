@@ -29,7 +29,7 @@ run from the repo root:
 
 - Lint: `uv run ruff check .`
 - Types: `uv run mypy src`
-- Tests: `uv run pytest`
+- Tests: `uv run pytest` (add `-n auto` to run on every CPU, as CI does)
 - Build the wheel (the CI `package` job): `uv build`
 
 Run the CLI with `uv run rh-mcp <command>`. Subcommands: `login`, `logout`,

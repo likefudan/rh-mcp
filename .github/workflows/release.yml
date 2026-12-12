@@ -79,7 +79,8 @@ jobs:
       # passed on the branch is not the same statement as this tag being sound.
       - run: uv run ruff check .
       - run: uv run mypy src
-      - run: uv run pytest
+      # pytest-xdist: one worker per runner CPU. Same suite, same tests.
+      - run: uv run pytest -n auto
       - name: Independent security review — adversarial tests
         env:
           PYTHONPATH: ${{ github.workspace }}

@@ -34,6 +34,7 @@ rh-mcp = "rh_mcp.cli:main"
 dev = [
     "mypy>=1.11",
     "pytest>=8.3",
+    "pytest-xdist>=3.6",
     "ruff>=0.6",
 ]
 

@@ -56,7 +56,8 @@ jobs:
           uv run python -c "import sys; want='${{ matrix.python-version }}'.split('.'); got=[str(n) for n in sys.version_info[:len(want)]]; assert got == want, f'expected {want}, running {got}'; print(f'interpreter confirmed: {\".\".join(got)}')"
       - run: uv run ruff check .
       - run: uv run mypy src
-      - run: uv run pytest
+      # pytest-xdist: one worker per runner CPU. Same suite, same tests.
+      - run: uv run pytest -n auto
 
       # The independent reviewer's own adversarial tests, run as an acceptance
       # gate rather than as a historical document. Four of these failed against

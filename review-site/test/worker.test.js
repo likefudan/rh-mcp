@@ -164,3 +164,38 @@ test("GitHub OIDC replaces the shared tokens, for the named workflow on main onl
   const reviewer = await handle(req("/api/reviews", { headers: { Authorization: `Bearer ${await use({ job_workflow_ref: applyRef })}` } }), env, deps);
   assert.equal(reviewer.status, 403, "an Actions token is not a reviewer");
 });
+
+test("the gateway overview is behind Access and summarizes the reviewed manifest", async () => {
+  const { env, deps } = await setup();
+  const fs = await import("node:fs");
+  const manifest = JSON.parse(fs.readFileSync(new URL("../../src/rh_mcp/manifests/read-manifest.json", import.meta.url)));
+  deps.fetchManifest = async () => manifest;
+  assert.equal((await handle(req("/api/gateway"), env, deps)).status, 403, "no Access token");
+  const access = await signedAccessToken();
+  deps.fetchCerts = async () => access.certs;
+  const res = await handle(req("/api/gateway", { headers: { "Cf-Access-Jwt-Assertion": access.token } }), env, deps);
+  assert.equal(res.status, 200);
+  const g = await res.json();
+  const entries = manifest.entries;
+  assert.equal(g.counts.total, entries.length);
+  assert.equal(g.counts.read, entries.filter((e) => e.disposition === "allowed" && !e.mutates).length);
+  assert.equal(g.counts.write, entries.filter((e) => e.disposition === "allowed" && e.mutates).length);
+  assert.equal(g.counts.denied, entries.filter((e) => e.disposition !== "allowed").length);
+  for (const t of g.tools.filter((t) => /order/.test(t.name) && /^(place|cancel|replace)_/.test(t.name))) {
+    assert.equal(t.state, "denied", `${t.name} must show as not exposed`);
+  }
+  assert.ok(!("input_schema" in g.tools[0]), "schemas are reduced to argument names");
+
+  deps.fetchManifest = async () => { throw new Error("down"); };
+  const down = await handle(req("/api/gateway", { headers: { "Cf-Access-Jwt-Assertion": access.token } }), env, deps);
+  assert.equal(down.status, 502);
+});
+
+test("the page script parses", async () => {
+  const { APP_JS } = await import("../src/ui.js");
+  const { writeFileSync, mkdtempSync } = await import("node:fs");
+  const { execFileSync } = await import("node:child_process");
+  const dir = mkdtempSync((await import("node:os")).tmpdir() + "/app-");
+  writeFileSync(dir + "/app.mjs", APP_JS);
+  execFileSync(process.execPath, ["--check", dir + "/app.mjs"]);
+});

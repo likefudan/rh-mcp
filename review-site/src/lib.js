@@ -236,3 +236,31 @@ export async function verifyGithubOidc(token, { audience, repository, workflow, 
   if (selfHosted && payload.runner_environment !== "self-hosted") throw new Error("GitHub token is not from the probe Mac");
   return payload;
 }
+
+// The gateway overview: what rh-mcp exposes today, from the reviewed manifest
+// on main. Only the fields a reader needs; schemas shrink to argument names.
+export function gatewaySummary(manifest) {
+  const tools = (manifest.entries || []).map((e) => {
+    const props = e.input_schema && typeof e.input_schema === "object" ? e.input_schema.properties || {} : {};
+    const required = new Set(Array.isArray(e.input_schema?.required) ? e.input_schema.required : []);
+    const state = e.disposition !== "allowed" ? "denied" : e.mutates ? "write" : "read";
+    return {
+      name: String(e.capability || e.provider_tool_name),
+      provider_name: String(e.provider_tool_name),
+      state,
+      read_only_hint: e.annotations?.readOnlyHint === true,
+      description: String(e.description || ""),
+      rationale: String(e.rationale || ""),
+      arguments: Object.keys(props).sort().map((name) => ({ name, required: required.has(name) })),
+    };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+  const count = (s) => tools.filter((t) => t.state === s).length;
+  return {
+    manifest_version: manifest.manifest_version,
+    reviewed_at: manifest.reviewer?.reviewed_at ?? null,
+    observed_at: manifest.observed_at ?? null,
+    full_manifest_digest: manifest.full_manifest_digest ?? null,
+    counts: { total: tools.length, read: count("read"), write: count("write"), denied: count("denied") },
+    tools,
+  };
+}

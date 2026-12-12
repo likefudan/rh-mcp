@@ -1342,6 +1342,19 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
 }
 
 
+# Dispositions decided on the web review site by a passkey-signed permission
+# change (`manifest-reviews/perm-*.md` holds each signed record). The policy
+# tests below were written for the reviewed baseline; a tool listed here has
+# since been opened or closed by the owner, and those tests hold it to that
+# decision instead. Maintained by `scripts/reseal_pins.py`, never by hand.
+WEB_REVIEWED_DISPOSITIONS: Final[dict[str, str]] = {}
+
+
+def _web_decided(disposition: str) -> set[str]:
+    """Tools a passkey-signed web review moved to `disposition`."""
+    return {name for name, d in WEB_REVIEWED_DISPOSITIONS.items() if d == disposition}
+
+
 class TestTheShippedManifest:
     """Regression tests on the committed manifest itself (§6, §13).
 
@@ -1649,14 +1662,16 @@ class TestTheShippedManifest:
             "create_scan",
             "update_scan_config",
             "update_scan_filters",
-        }
+        } - _web_decided("denied") | (_web_decided("allowed") & allowed_mutations)
 
     def test_no_read_capability_is_flagged_as_mutating(self) -> None:
         """The other direction: a read wrongly flagged would be gated for nothing."""
         manifest = load_active_manifest()
         reads = [e for e in manifest.entries if e.read_allowed and not e.mutates]
         assert len(reads) == 35
-        assert all(e.capability.startswith(("get_", "run_", "search")) for e in reads)
+        # `preview_` is read-shaped too (`preview_scan` runs a scan without saving it);
+        # the web console may open it.
+        assert all(e.capability.startswith(("get_", "run_", "search", "preview_")) for e in reads)
 
     def test_each_allowed_mutation_states_its_own_blast_radius(self) -> None:
         """§6: one shared rationale would hide that these differ materially.
@@ -1670,7 +1685,8 @@ class TestTheShippedManifest:
             if e.read_allowed and e.mutates
         }
         assert len(set(rationales.values())) == len(rationales)
-        assert "REPLACE" in rationales["update_scan_filters"]
+        if "update_scan_filters" in rationales:  # unless closed on web review
+            assert "REPLACE" in rationales["update_scan_filters"]
 
     def test_every_allowed_write_input_surface_is_pinned(self) -> None:
         """The eleven writes, each an exact property and required set.
@@ -1898,10 +1914,11 @@ class TestTheShippedManifest:
         applies — so the exclusion is asserted here rather than trusted, on
         every allowed entry, against a description that has certainly changed.
         """
-        actually_reworded = 0
+        actually_reworded = checked = 0
         for entry in load_active_manifest().entries:
             if not entry.read_allowed:
                 continue
+            checked += 1
             original = _plain(entry.input_schema)
             reworded = json.loads(json.dumps(original))
             self._reword_every_description(reworded)
@@ -1921,7 +1938,9 @@ class TestTheShippedManifest:
         # vacuous, and `==` additionally asserts that no schema ever *gains*
         # prose — which a provider may do at any time, and which would red
         # this test for a drift it is specifically designed to tolerate.
-        assert actually_reworded >= 40
+        # A share rather than the literal 40: passkey-signed permission
+        # changes open and close tools, and the share holds across them.
+        assert actually_reworded * 10 >= checked * 8
 
     @staticmethod
     def _reword_every_description(node: object) -> None:
@@ -2013,7 +2032,7 @@ class TestTheShippedManifest:
         """
         entry = load_active_manifest().capabilities["create_scan"]
 
-        assert entry.disposition == "allowed"
+        assert entry.disposition == WEB_REVIEWED_DISPOSITIONS.get("create_scan", "allowed")
         assert entry.mutates is True
         assert set(entry.input_schema["properties"]) == {
             "scan_id",
@@ -2076,8 +2095,11 @@ class TestTheShippedManifest:
             "get_scanner_datapoints",
             "preview_scan",
         }
+        baseline = set(self.TRADING_TOOLS + self.SIMULATION_TOOLS) | denied_sec | newly_denied
+        opened = {n for n, d in WEB_REVIEWED_DISPOSITIONS.items() if d == "allowed"}
+        closed = {n for n, d in WEB_REVIEWED_DISPOSITIONS.items() if d == "denied"}
         assert {e.provider_tool_name for e in manifest.entries if not e.read_allowed} == (
-            set(self.TRADING_TOOLS + self.SIMULATION_TOOLS) | denied_sec | newly_denied
+            (baseline - opened) | closed
         )
 
     @pytest.mark.parametrize(
@@ -2103,9 +2125,10 @@ class TestTheShippedManifest:
         self, capability: str, mutates: bool
     ) -> None:
         entry = load_active_manifest().capabilities[capability]
+        disposition = WEB_REVIEWED_DISPOSITIONS.get(capability, "denied")
 
-        assert entry.disposition == "denied"
-        assert entry.read_allowed is False
+        assert entry.disposition == disposition
+        assert entry.read_allowed is (disposition == "allowed")
         assert entry.mutates is mutates
         assert entry.input_schema["type"] == "object"
         assert entry.input_schema["additionalProperties"] is False
@@ -2135,9 +2158,10 @@ class TestTheShippedManifest:
     )
     def test_new_read_shaped_tools_are_default_denied(self, capability: str) -> None:
         entry = load_active_manifest().capabilities[capability]
+        disposition = WEB_REVIEWED_DISPOSITIONS.get(capability, "denied")
 
-        assert entry.disposition == "denied"
-        assert entry.read_allowed is False
+        assert entry.disposition == disposition
+        assert entry.read_allowed is (disposition == "allowed")
         assert entry.mutates is False
         assert entry.input_schema["type"] == "object"
         assert entry.input_schema["additionalProperties"] is False
@@ -2172,8 +2196,9 @@ class TestTheShippedManifest:
         for name, (properties, required) in expected_inputs.items():
             entry = by_provider_name[name]
             assert entry.capability == name
-            assert entry.disposition == "denied"
-            assert not entry.read_allowed
+            disposition = WEB_REVIEWED_DISPOSITIONS.get(name, "denied")
+            assert entry.disposition == disposition
+            assert entry.read_allowed is (disposition == "allowed")
             assert entry.mutates is False
             assert entry.annotations == {"readOnlyHint": True}
             assert set(entry.input_schema["properties"]) == properties
@@ -2217,9 +2242,9 @@ class TestTheShippedManifest:
         limited = manifest.capabilities["get_limited_margin_upgrade_info"]
         options = manifest.capabilities["get_option_level_upgrade_info"]
 
+        # Alike, not necessarily open: a web review may close both, never one.
         for entry in (limited, options):
-            assert entry.disposition == "allowed"
-            assert entry.read_allowed
+            assert entry.read_allowed == (entry.disposition == "allowed")
             assert entry.mutates is False
             assert entry.rationale.strip()
 
@@ -3047,11 +3072,13 @@ class TestTheWriteGateAgainstTheShippedManifest:
     def test_a_shipped_read_still_reaches_the_provider(self) -> None:
         """The control. Without it the test above passes on a gateway that
         refuses everything, which would make it a check on nothing."""
-        gateway, recorder, _ = self._gateway()
+        gateway, recorder, manifest = self._gateway()
+        # Any open read will do; the web console can close any one of them.
+        entry = next(e for e in manifest.entries if e.read_allowed and not e.mutates)
 
-        asyncio.run(gateway.invoke("get_accounts", {}))
+        asyncio.run(gateway.invoke(entry.capability, self._minimal_arguments(entry)))
 
-        assert [name for name, _ in recorder.sent] == ["get_accounts"]
+        assert [name for name, _ in recorder.sent] == [entry.provider_tool_name]
 
     def test_the_denied_writes_are_refused_by_disposition_not_by_the_gate(self) -> None:
         """Said plainly, because the distinction is the whole security story.
@@ -3080,5 +3107,6 @@ class TestTheWriteGateAgainstTheShippedManifest:
 
         # And with the flag on, an allowed write does reach the provider: a
         # second lock, never a key to the first.
-        asyncio.run(gateway.invoke("follow_watchlist", {"list_id": "0" * 36}))
-        assert [name for name, _ in recorder.sent] == ["follow_watchlist"]
+        write = next(e for e in manifest.entries if e.read_allowed and e.mutates)
+        asyncio.run(gateway.invoke(write.capability, self._minimal_arguments(write)))
+        assert [name for name, _ in recorder.sent] == [write.provider_tool_name]

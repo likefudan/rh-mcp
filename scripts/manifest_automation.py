@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -741,29 +741,19 @@ def _changed_section(report: str) -> str:
     return report[report.index(marker) :].strip() if marker in report else "(none)"
 
 
-def prepare_refresh(candidate_path: Path, repo_root: Path, report_path: Path) -> str:
-    manifest_path = repo_root / "src/rh_mcp/manifests/read-manifest.json"
-    previous = load_manifest_file(manifest_path)
-    candidate = _load_candidate(candidate_path)
-    summary = classify_candidate(candidate, manifest_path)
-    if summary.state != "refresh":
-        raise AutomationError(f"candidate is {summary.state}, not a same-set refresh")
-    refresh_diff = diff_surface(candidate, manifest_path)
+def reseal_release_files(
+    repo_root: Path,
+    previous_digest: str,
+    document: Mapping[str, Any],
+    changelog_entry: Callable[[str, str], str],
+    comparison_base: str,
+) -> tuple[str, str]:
+    """Bump the patch version and re-pin every document to `document`'s digest.
 
-    # Resolved here, before a single file is written. It used to run at the
-    # end, next to the link it feeds, so a shallow checkout raised only after
-    # seven files had already been rewritten — a refusal that still left the
-    # tree half-refreshed.
-    comparison_base = _comparison_base(repo_root, _read_version(repo_root / "pyproject.toml"))
-
-    try:
-        document = refresh(candidate_path, manifest_path)
-    except RefusedError as exc:
-        raise AutomationError(str(exc)) from None
-    manifest_path.write_text(
-        json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-
+    Shared by the provider refresh and by the web review/permission paths, so
+    a manifest change arrives as the same release-shaped diff whatever made
+    it. Returns (old_version, new_version).
+    """
     pyproject = repo_root / "pyproject.toml"
     old_version = _read_version(pyproject)
     new_version = _next_patch(old_version)
@@ -774,7 +764,7 @@ def prepare_refresh(candidate_path: Path, repo_root: Path, report_path: Path) ->
     manifest_version = str(document["manifest_version"])
     _replace_once(
         repo_root / "tests/test_manifest.py",
-        f'    SHIPPED_DIGEST = "{previous.digest}"',
+        f'    SHIPPED_DIGEST = "{previous_digest}"',
         f'    SHIPPED_DIGEST = "{digest}"',
     )
 
@@ -811,9 +801,7 @@ same tagged artifact."""
     insertion_point = "## [Unreleased]\n"
     if text.count(insertion_point) != 1:
         raise AutomationError("CHANGELOG has no unique Unreleased insertion point")
-    entry = _changelog_entry(
-        old_version=old_version, new_version=new_version, document=document, moved=summary.moved
-    )
+    entry = changelog_entry(old_version, new_version)
     text = text.replace(insertion_point, f"{insertion_point}\n{entry}\n", 1)
     changelog.write_text(text, encoding="utf-8")
     # Compare from the newest tag that exists, not from `v{old_version}` — the
@@ -855,6 +843,44 @@ same tagged artifact."""
         f"{retained}"
     )
     _replace_marked(changelog, LINKS_START, LINKS_END, links)
+
+    return old_version, new_version
+
+
+def prepare_refresh(candidate_path: Path, repo_root: Path, report_path: Path) -> str:
+    manifest_path = repo_root / "src/rh_mcp/manifests/read-manifest.json"
+    previous = load_manifest_file(manifest_path)
+    candidate = _load_candidate(candidate_path)
+    summary = classify_candidate(candidate, manifest_path)
+    if summary.state != "refresh":
+        raise AutomationError(f"candidate is {summary.state}, not a same-set refresh")
+    refresh_diff = diff_surface(candidate, manifest_path)
+
+    # Resolved here, before a single file is written. It used to run at the
+    # end, next to the link it feeds, so a shallow checkout raised only after
+    # seven files had already been rewritten — a refusal that still left the
+    # tree half-refreshed.
+    comparison_base = _comparison_base(repo_root, _read_version(repo_root / "pyproject.toml"))
+
+    try:
+        document = refresh(candidate_path, manifest_path)
+    except RefusedError as exc:
+        raise AutomationError(str(exc)) from None
+    manifest_path.write_text(
+        json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    old_version, new_version = reseal_release_files(
+        repo_root,
+        previous.digest,
+        document,
+        lambda old, new: _changelog_entry(
+            old_version=old, new_version=new, document=document, moved=summary.moved
+        ),
+        comparison_base,
+    )
+    manifest_version = str(document["manifest_version"])
+    digest = str(document[FULL_MANIFEST_DIGEST_FIELD])
 
     report = f"""# Automated manifest refresh
 

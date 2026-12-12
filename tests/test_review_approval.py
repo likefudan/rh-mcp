@@ -6,6 +6,7 @@ import base64
 import copy
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -350,6 +351,27 @@ def _permission(changes: dict[str, Any], base: str | None = None) -> dict[str, A
     }
 
 
+def _open_read() -> str:
+    """A read that is open in the shipped manifest (the web console moves these)."""
+    return next(
+        e.provider_tool_name
+        for e in load_manifest_text(MANIFEST.read_text()).entries
+        if e.read_allowed and not e.mutates
+    )
+
+
+def _closed_read() -> str:
+    """A denied, non-trading, read-shaped tool that a signed change may open."""
+    document = json.loads(MANIFEST.read_text())
+    for entry in document["entries"]:
+        if entry["disposition"] != "denied" or entry.get("mutates"):
+            continue
+        name = entry["capability"]
+        if name.startswith(("get_", "list_", "search")) and "order" not in name:
+            return name
+    raise AssertionError("no closed read-shaped tool left in the manifest")
+
+
 def _registry(passkey: OpensslPasskey) -> PasskeyRegistry:
     return PasskeyRegistry(RP_ID, ORIGIN, (review_approval.Passkey(
         passkey.entry["credential_id"], passkey.entry["name"],
@@ -359,15 +381,16 @@ def _registry(passkey: OpensslPasskey) -> PasskeyRegistry:
 
 def test_a_signed_permission_change_closes_and_opens_tools(tmp_path: Path) -> None:
     passkey = OpensslPasskey(tmp_path)
+    close, open_ = _open_read(), _closed_read()
     signed = _permission(
         {
-            "get_equity_quotes": {
+            close: {
                 "disposition": "denied",
-                "rationale": "No consumer reads quotes from here any more.",
+                "rationale": "No consumer reads this from here any more.",
             },
-            "get_sec_filing": {
+            open_: {
                 "disposition": "allowed",
-                "rationale": "Research reads SEC filings.",
+                "rationale": "Research reads this from now on.",
             },
         }
     )
@@ -376,9 +399,9 @@ def test_a_signed_permission_change_closes_and_opens_tools(tmp_path: Path) -> No
     )
     assert who.name == "Owner"
     by = {e["capability"]: e for e in document["entries"]}
-    assert by["get_equity_quotes"]["disposition"] == "denied"
-    assert by["get_sec_filing"]["disposition"] == "allowed"
-    assert "Denied on web review" in by["get_equity_quotes"]["rationale"]
+    assert by[close]["disposition"] == "denied"
+    assert by[open_]["disposition"] == "allowed"
+    assert "Denied on web review" in by[close]["rationale"]
     before = load_manifest_text(MANIFEST.read_text())
     reloaded = load_manifest_text(json.dumps(document))
     assert reloaded.digest != before.digest
@@ -397,8 +420,8 @@ def test_a_signed_permission_change_closes_and_opens_tools(tmp_path: Path) -> No
     [
         ({"place_equity_order": {"disposition": "allowed", "rationale": "x" * 30}}, "trading"),
         ({"cancel_crypto_order": {"disposition": "allowed", "rationale": "x" * 30}}, "trading"),
-        ({"get_sec_filing": {"disposition": "allowed", "rationale": "short"}}, "rationale"),
-        ({"get_accounts": {"disposition": "allowed", "rationale": "x" * 30}}, "already allowed"),
+        ({_closed_read(): {"disposition": "allowed", "rationale": "short"}}, "rationale"),
+        ({_open_read(): {"disposition": "allowed", "rationale": "x" * 30}}, "already allowed"),
         ({"no_such_tool": {"disposition": "denied", "rationale": "x" * 30}}, "no such"),
         ({"get_accounts": {"disposition": "maybe", "rationale": "x" * 30}}, "disposition"),
         ({}, "names no tools"),
@@ -438,7 +461,7 @@ def test_permission_change_and_review_cannot_stand_in_for_each_other(tmp_path: P
 def test_cli_apply_permissions_writes_manifest_and_record(tmp_path: Path) -> None:
     passkey = OpensslPasskey(tmp_path)
     signed = _permission(
-        {"get_equity_quotes": {"disposition": "denied", "rationale": "Not used | any more."}}
+        {_open_read(): {"disposition": "denied", "rationale": "Not used | any more."}}
     )
     (tmp_path / "approval.json").write_text(json.dumps(_approval(signed, passkey.assert_(signed))))
     (tmp_path / "passkeys.json").write_text(
@@ -458,7 +481,7 @@ def test_cli_apply_permissions_writes_manifest_and_record(tmp_path: Path) -> Non
     )  # fmt: skip
     assert code == 0
     record = (records / "perm-fedcba9876543210.md").read_text()
-    assert "`get_equity_quotes` | denied | Not used \\| any more." in record
+    assert f"`{_open_read()}` | denied | Not used \\| any more." in record
     assert (
         load_manifest_text(manifest.read_text()).digest
         != load_manifest_text(MANIFEST.read_text()).digest
@@ -487,3 +510,81 @@ def test_the_site_locks_every_tool_python_would_refuse_to_open() -> None:
         )
         if c.category == CATEGORY_TRADING:
             assert e["provider_tool_name"] in locked, e["provider_tool_name"]
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_resealed_permission_change_is_a_releasable_commit(tmp_path: Path) -> None:
+    """`--reseal` leaves a tree whose manifest tests pass and the release check accepts."""
+    if not subprocess.run(
+        ["git", "-C", str(ROOT), "describe", "--tags", "--abbrev=0"], capture_output=True
+    ).stdout:
+        pytest.skip("no release tag in this checkout")
+    clone = tmp_path / "repo"
+    subprocess.run(["git", "clone", "--quiet", str(ROOT), str(clone)], check=True)
+    for rel in ("scripts", "tests", "src"):  # this checkout's working tree, not HEAD
+        shutil.rmtree(clone / rel)
+        shutil.copytree(ROOT / rel, clone / rel, ignore=shutil.ignore_patterns("__pycache__"))
+    git = ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", "base"], check=True)
+    base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    passkey = OpensslPasskey(tmp_path)
+    close, open_ = _open_read(), _closed_read()
+    signed = _permission(
+        {
+            close: {"disposition": "denied", "rationale": "No consumer reads this any more."},
+            open_: {"disposition": "allowed", "rationale": "Research reads this from now on."},
+        }
+    )
+    (tmp_path / "approval.json").write_text(json.dumps(_approval(signed, passkey.assert_(signed))))
+    (tmp_path / "passkeys.json").write_text(
+        json.dumps({"rp_id": RP_ID, "origin": ORIGIN, "passkeys": [passkey.entry]})
+    )
+    env = {**os.environ, "PYTHONPATH": str(clone / "src")}
+    applied = subprocess.run(
+        [
+            sys.executable, "scripts/review_approval.py", "apply-permissions",
+            "--approval", str(tmp_path / "approval.json"),
+            "--passkeys", str(tmp_path / "passkeys.json"),
+            "--record-dir", "manifest-reviews",
+            "--reseal",
+        ],
+        cwd=clone, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert applied.returncode == 0, applied.stderr
+    assert "::warning::" not in applied.stderr, applied.stderr
+    record = (clone / "manifest-reviews/perm-fedcba9876543210.md").read_text()
+    assert "Not re-pinned" not in record
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "--quiet", "-m", "reseal"], check=True)
+
+    tests = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_manifest.py"],
+        cwd=clone, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert tests.returncode == 0, tests.stdout[-3000:]
+    verified = subprocess.run(
+        [sys.executable, "scripts/verify_release_pr.py", base, "HEAD"],
+        cwd=clone, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert verified.returncode == 0, verified.stderr
+
+
+def test_paired_tools_cannot_be_split(tmp_path: Path) -> None:
+    from tool_review import PAIRED_TOOLS
+
+    document = load_manifest_text(MANIFEST.read_text())
+    first, second = PAIRED_TOOLS[0]
+    state = {e.capability: e.disposition for e in document.entries}
+    flip = "denied" if state[first] == "allowed" else "allowed"
+    passkey = OpensslPasskey(tmp_path)
+    one = _permission({first: {"disposition": flip, "rationale": "x" * 30}})
+    with pytest.raises(ReviewError, match="pair"):
+        review_approval.apply_permission_approval(
+            _approval(one, passkey.assert_(one)), MANIFEST, _registry(passkey)
+        )
+    both = _permission({n: {"disposition": flip, "rationale": "x" * 30} for n in (first, second)})
+    review_approval.apply_permission_approval(
+        _approval(both, passkey.assert_(both)), MANIFEST, _registry(passkey)
+    )

@@ -3,7 +3,7 @@
 //
 // APP_JS is shipped as a string: keep it free of backticks, dollar-brace and
 // backslashes so the template literal below stays a plain copy.
-import { b64urlDecode, b64urlEncode, canonicalJson, challengeFor, sha256 } from "./lib.js";
+import { b64urlDecode, b64urlEncode, canonicalJson, challengeFor, recommendReview, sha256 } from "./lib.js";
 
 export const INDEX_HTML = `<!doctype html>
 <html lang="zh">
@@ -74,6 +74,7 @@ export const INDEX_HTML = `<!doctype html>
   tbody tr { cursor: pointer; } tbody tr:hover { background: var(--bg); }
   tr.staged td:first-child { box-shadow: inset 3px 0 0 var(--warn); }
   td.nw, th.nw { white-space: nowrap; width: 1%; }
+  tr.detail td { padding-top: 0; font-size: 13px; }
   td .name { font-family: ui-monospace, Menlo, monospace; font-weight: 600; }
   td .desc { color: var(--muted); font-size: 13px; margin-top: 2px; }
   .drawer-bg { position: fixed; inset: 0; background: #0006; z-index: 10; }
@@ -113,7 +114,7 @@ export const INDEX_HTML = `<!doctype html>
 </body>
 </html>`;
 
-const shared = [canonicalJson, b64urlEncode, b64urlDecode, sha256, challengeFor]
+const shared = [canonicalJson, b64urlEncode, b64urlDecode, sha256, challengeFor, recommendReview]
   .map((fn) => fn.toString())
   .join("\n\n");
 
@@ -544,40 +545,50 @@ async function showReview(id) {
   const decisions = { added: {}, removed: [], changed_allowed: {} };
   const message = el("div", { class: "message" });
 
-  const addedCards = bundle.added.map((tool) => {
+  // One table, every row pre-filled with a recommendation (recommendReview,
+  // lib.js). The reviewer changes only what they disagree with and signs once.
+  const rec = recommendReview(bundle);
+  const detailRow = (cols, ...content) => el("tr", { class: "detail" }, el("td", { colspan: String(cols) }, ...content));
+
+  const addedRows = bundle.added.map((tool) => {
+    const r = rec.added[tool.name];
     const d = (decisions.added[tool.name] = {
-      capability: tool.name, disposition: "denied", mutates: tool.suggested_mutates, rationale: "",
+      capability: r.capability, disposition: r.disposition, mutates: r.mutates, rationale: r.rationale,
     });
     const trading = tool.category === "trading";
-    const radio = (value, text) => {
-      const input = el("input", { type: "radio", name: "d-" + tool.name, value });
-      if (value === "denied") input.checked = true;
-      if (value === "allowed" && trading) input.disabled = true;
-      if (decided) input.disabled = true;
-      input.addEventListener("change", () => { d.disposition = value; });
-      return el("label", {}, input, " " + text);
-    };
+    const select = el("select", {}, el("option", { value: "denied" }, "拒绝"), el("option", { value: "allowed" }, "允许"));
+    select.value = d.disposition;
+    if (trading) select.options[1].disabled = true;
+    select.disabled = decided;
     const mutates = el("input", { type: "checkbox" });
     mutates.checked = d.mutates;
     mutates.disabled = decided;
     mutates.addEventListener("change", () => { d.mutates = mutates.checked; });
-    const rationale = el("textarea", { placeholder: "理由（至少 20 个字符）：为什么允许或拒绝" });
+    const rationale = el("textarea", { rows: "2", style: "width:100%;min-height:0" });
+    rationale.value = d.rationale;
     rationale.disabled = decided;
     rationale.addEventListener("input", () => { d.rationale = rationale.value; });
-    return el("div", { class: "card" },
-      el("h3", {}, tool.name),
-      el("div", {}, el("span", { class: "tag" + (trading ? " trading" : "") }, CATEGORY_LABEL[tool.category] || tool.category),
+    const row = el("tr", {},
+      el("td", {}, el("div", { class: "name" }, tool.name),
+        el("div", { class: "desc" }, "参数：" + (tool.inputs.join(", ") || "无"))),
+      el("td", {}, el("span", { class: "tag" + (trading ? " trading" : "") }, CATEGORY_LABEL[tool.category] || tool.category),
         tool.flags.map((f) => el("span", { class: "tag" }, f))),
-      el("div", { class: "muted" }, tool.category_note),
-      el("div", {}, "参数：" + (tool.inputs.join(", ") || "无") + (tool.required.length ? "（必填：" + tool.required.join(", ") + "）" : "")),
-      el("div", {}, "注解：" + JSON.stringify(tool.annotations)),
-      el("ul", {}, tool.reasons.map((r) => el("li", {}, r))),
-      el("details", {}, el("summary", {}, "provider 描述（不可信文本）"), el("pre", {}, tool.description || "(无)")),
-      el("details", {}, el("summary", {}, "输入 schema"), el("pre", {}, JSON.stringify(tool.input_schema, null, 2))),
-      el("div", { class: "row" }, radio("denied", "拒绝"), radio("allowed", "允许"),
-        el("label", {}, mutates, " 会改变状态 (mutates)")),
-      rationale);
+      el("td", {}, r.reason_zh),
+      el("td", { class: "nw" }, select, el("div", {}, el("label", { class: "muted" }, mutates, " mutates"))));
+    const mark = () => row.classList.toggle("staged", d.disposition !== r.disposition);
+    select.addEventListener("change", () => { d.disposition = select.value; mark(); });
+    return [row, detailRow(4,
+      el("details", {}, el("summary", {}, "详情：理由（写入 manifest）、描述、schema"),
+        rationale,
+        el("div", { class: "muted" }, tool.category_note),
+        el("ul", {}, tool.reasons.map((x) => el("li", {}, x))),
+        el("div", {}, "注解：" + JSON.stringify(tool.annotations)),
+        el("div", {}, "provider 描述（不可信文本）："), el("pre", {}, tool.description || "(无)"),
+        el("pre", {}, JSON.stringify(tool.input_schema, null, 2))))];
   });
+  const addedTable = el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {}, "工具"), el("th", {}, "类别 / 风险"), el("th", {}, "推荐理由"), el("th", { class: "nw" }, "决定"))),
+    el("tbody", {}, addedRows.flat()));
 
   const removedCards = bundle.removed.map((tool) => {
     const box = el("input", { type: "checkbox" });
@@ -592,25 +603,40 @@ async function showReview(id) {
       el("label", {}, box, " 已知悉，从 manifest 删除"));
   });
 
-  const changedCards = bundle.changed.map((change) => {
-    const parts = [el("h3", {}, change.name + "（" + change.disposition + "）" + (change.needs_review ? " — 需复核" : ""))];
-    change.risk.forEach((r) => parts.push(el("div", { class: "warn" }, r)));
+  const reviewChanges = bundle.changed.filter((c) => c.needs_review);
+  const otherChanges = bundle.changed.filter((c) => !c.needs_review);
+  const changeDetail = (change) => {
+    const parts = [];
+    change.risk.forEach((x) => parts.push(el("div", { class: "warn" }, x)));
     if (change.input_changes.length) parts.push(el("div", {}, "输入 schema："), schemaChangeList(change.input_changes));
     if (change.output_changes.length) parts.push(el("div", {}, "输出 schema："), schemaChangeList(change.output_changes));
     if (change.annotation_changes.length) parts.push(el("div", {}, "注解：" + change.annotation_changes.join("; ")));
     if (change.description_changed) parts.push(el("div", { class: "muted" }, "描述文字有变化"));
-    if (change.needs_review) {
-      const d = (decisions.changed_allowed[change.name] = { action: "keep", rationale: "" });
-      const select = el("select", {}, el("option", { value: "keep" }, "保持允许"), el("option", { value: "deny" }, "改为拒绝"));
-      select.disabled = decided;
-      select.addEventListener("change", () => { d.action = select.value; });
-      const rationale = el("textarea", { placeholder: "理由（至少 20 个字符）" });
-      rationale.disabled = decided;
-      rationale.addEventListener("input", () => { d.rationale = rationale.value; });
-      parts.push(el("div", { class: "row" }, select), rationale);
-    }
-    return el("div", { class: "card" }, ...parts);
+    return parts;
+  };
+  const changedRows = reviewChanges.map((change) => {
+    const r = rec.changed_allowed[change.name];
+    const d = (decisions.changed_allowed[change.name] = { action: r.action, rationale: r.rationale });
+    const select = el("select", {}, el("option", { value: "keep" }, "保持允许"), el("option", { value: "deny" }, "改为拒绝"));
+    select.value = d.action;
+    select.disabled = decided;
+    const rationale = el("textarea", { rows: "2", style: "width:100%;min-height:0" });
+    rationale.value = d.rationale;
+    rationale.disabled = decided;
+    rationale.addEventListener("input", () => { d.rationale = rationale.value; });
+    const widened = change.input_changes.filter((c) => c.widening).map((c) => (c.path || "(root)") + " " + c.kind);
+    const row = el("tr", {},
+      el("td", {}, el("div", { class: "name" }, change.name), el("div", { class: "desc" }, widened.join("; "))),
+      el("td", {}, r.reason_zh),
+      el("td", { class: "nw" }, select));
+    select.addEventListener("change", () => { d.action = select.value; row.classList.toggle("staged", d.action !== r.action); });
+    return [row, detailRow(3, el("details", {}, el("summary", {}, "详情：理由（写入 manifest）和 schema 变化"), rationale, ...changeDetail(change)))];
   });
+  const changedTable = el("table", {},
+    el("thead", {}, el("tr", {}, el("th", {}, "工具"), el("th", {}, "推荐理由"), el("th", { class: "nw" }, "决定"))),
+    el("tbody", {}, changedRows.flat()));
+  const otherList = el("details", {}, el("summary", {}, "其余 " + otherChanges.length + " 个已审核工具只是描述或 schema 有变化，原决定自动沿用（展开查看）"),
+    otherChanges.map((change) => el("div", { class: "card" }, el("h3", {}, change.name + "（" + change.disposition + "）"), ...changeDetail(change))));
 
   const signed = () => ({
     review_id: id,
@@ -672,12 +698,15 @@ async function showReview(id) {
     el("div", { class: "muted" }, "基线 manifest " + bundle.base_manifest_version + " · 工具 " + bundle.prior_count + " → " + bundle.observed_count + " · 观测于 " + bundle.observed_at),
     el("p", { class: "muted" }, "分类和风险标记是启发式建议，所有新工具默认拒绝；交易类工具不能允许。提交时会用你的 passkey 对这些决定签名，GitHub 上会再验证一遍。"),
     decided ? el("p", { class: "ok" }, "这次变更已经由 " + (status.approved_by || "") + " 批准。") : null,
-    bundle.added.length ? [el("h2", {}, "新增工具（" + bundle.added.length + "）"), addedCards] : null,
+    decided ? null : el("div", { class: "callout info" },
+      "每一行都已按推荐填好：新工具全部拒绝（默认拒绝，以后需要可在工具页单独开放），参数变宽的已允许读取保持允许。只改你不同意的行（改过的行左侧会标黄），然后在页底签名一次。"),
+    bundle.added.length ? [el("h2", {}, "新增工具（" + bundle.added.length + "）"), addedTable] : null,
     bundle.removed.length ? [el("h2", {}, "删除的工具（" + bundle.removed.length + "）"), removedCards] : null,
-    bundle.changed.length ? [el("h2", {}, "有变化的已审核工具（" + bundle.changed.length + "）"), changedCards] : null,
+    reviewChanges.length ? [el("h2", {}, "需复核的已允许工具（" + reviewChanges.length + "）"), changedTable] : null,
+    otherChanges.length ? otherList : null,
     decided
       ? (status.dispatch_error ? el("div", { class: "row" }, el("button", { onclick: retry }, "重试触发 GitHub")) : null)
-      : el("div", { class: "row" }, el("button", { onclick: approve }, "用 passkey 签名并批准")),
+      : el("div", { class: "row" }, el("button", { onclick: approve }, "按表中决定用 passkey 签名并批准")),
     message,
   );
 }

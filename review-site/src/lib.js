@@ -382,3 +382,63 @@ export function validateResearchResult(body) {
   if (!body.summary || typeof body.summary !== "object") throw new Error("summary missing");
   return { format: body.format, run_url: body.run_url, outcome: body.outcome, summary: body.summary };
 }
+
+// A recommended decision for every item of a review bundle, so the reviewer
+// can read one table and accept it instead of writing 35 rationales. Shipped
+// to the page as source text (see ui.js), so it must not use backticks,
+// dollar-brace or backslashes. It recommends; it never decides: every row is
+// editable, the passkey signs what the reviewer submits, and `tool_review.py
+// apply` re-checks all of it. Every new tool is recommended denied
+// (default-deny): opening one is a later, deliberate permission change.
+export function recommendReview(bundle) {
+  const sensitive = ["bank", "banking", "credit", "card", "transfer", "ach", "deposit", "withdraw", "wire"];
+  const ainvestUses = ["get_accounts", "get_portfolio", "get_equity_positions", "get_equity_orders",
+    "get_equity_quotes", "get_equity_price_book", "get_equity_historicals",
+    "get_equity_fundamentals", "get_equity_tradability", "get_financials", "search"];
+  const tokens = (name) => String(name).toLowerCase().split("_").filter(Boolean);
+  const added = {};
+  for (const tool of bundle.added || []) {
+    let zh;
+    let en;
+    if (tool.category === "trading") {
+      zh = "下单、取消或处理交易审批：按规则只能拒绝";
+      en = "Order-shaped: it places, cancels or decides on trades. rh-mcp never exposes trading. Denied.";
+    } else if (tokens(tool.name).some((t) => sensitive.includes(t))) {
+      zh = "银行或信用卡数据，很敏感，ainvest 用不到";
+      en = "Reads banking or credit-card data: sensitive, and no consumer needs it. Default-deny.";
+    } else if (tool.category !== "read") {
+      zh = "会修改 Robinhood 账户里的内容，ainvest 不需要写操作";
+      en = "Changes state in the Robinhood account; no consumer needs this write. Default-deny.";
+    } else {
+      zh = "只读，但 ainvest 目前用不到；以后需要可在工具页单独开放";
+      en = "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed.";
+    }
+    added[tool.name] = {
+      capability: tool.name,
+      disposition: "denied",
+      mutates: Boolean(tool.suggested_mutates),
+      reason_zh: zh,
+      rationale: en,
+    };
+  }
+  const changed = {};
+  for (const change of bundle.changed || []) {
+    if (!change.needs_review) continue;
+    const risk = (change.risk || []).join(" ");
+    const dangerous = ["ALLOWED_GAINED_ORDER_ARGUMENTS", "ALLOWED_READ_LOST_READ_ONLY_HINT", "ALLOWED_GAINED_DESTRUCTIVE_HINT"]
+      .some((flag) => risk.includes(flag));
+    const used = ainvestUses.includes(change.name);
+    changed[change.name] = dangerous
+      ? {
+        action: "deny",
+        reason_zh: "多了下单类参数或失去只读标记，建议改为拒绝" + (used ? "（ainvest 在用，会受影响）" : ""),
+        rationale: "The provider added order-shaped arguments or dropped the read-only hint on an allowed tool. Denied until re-reviewed.",
+      }
+      : {
+        action: "keep",
+        reason_zh: "已允许的读取多了可选参数或输出字段，仍然只读" + (used ? "，ainvest 在用" : ""),
+        rationale: "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed.",
+      };
+  }
+  return { added, changed_allowed: changed };
+}

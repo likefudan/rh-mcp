@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canonicalJson, derToRawSignature, validateDecisions, verifyAssertion } from "../src/lib.js";
+import { canonicalJson, derToRawSignature, recommendReview, validateDecisions, verifyAssertion } from "../src/lib.js";
 import { ORIGIN, RP_ID, bundle, goodSigned, makePasskey, sign } from "./helpers.js";
 
 test("canonical JSON sorts keys and keeps non-ASCII text", () => {
@@ -50,4 +50,34 @@ test("DER signatures convert to raw r||s", () => {
   assert.equal(raw[31], 0x80);
   assert.equal(raw[62], 0x01);
   assert.equal(raw[63], 0x02);
+});
+
+test("recommendations deny every new tool and pass the decision checks as they stand", () => {
+  const b = bundle();
+  b.added.push(
+    { name: "get_bank_accounts", category: "read", flags: [], suggested_mutates: false },
+    { name: "add_legend_drawing", category: "mutation", flags: [], suggested_mutates: true },
+  );
+  b.changed.push({ name: "get_option_orders", disposition: "allowed", needs_review: true, risk: ["ALLOWED_GAINED_ORDER_ARGUMENTS: side"] });
+  b.changed.push({ name: "get_equity_quotes", disposition: "allowed", needs_review: false, risk: [] });
+  const rec = recommendReview(b);
+  assert.deepEqual(Object.values(rec.added).map((d) => d.disposition), ["denied", "denied", "denied", "denied"]);
+  assert.match(rec.added.place_bond_order.reason_zh, /只能拒绝/);
+  assert.match(rec.added.get_bank_accounts.reason_zh, /银行/);
+  assert.equal(rec.added.add_legend_drawing.mutates, true);
+  assert.equal(rec.changed_allowed.get_portfolio.action, "keep");
+  assert.equal(rec.changed_allowed.get_option_orders.action, "deny");
+  assert.ok(!("get_equity_quotes" in rec.changed_allowed));
+  const strip = (o, keep) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.fromEntries(keep.map((f) => [f, v[f]]))]));
+  const signed = {
+    review_id: "0123456789abcdef",
+    candidate_sha256: b.candidate_sha256,
+    base_manifest_digest: b.base_manifest_digest,
+    decisions: {
+      added: strip(rec.added, ["capability", "disposition", "mutates", "rationale"]),
+      removed: ["get_scans"],
+      changed_allowed: strip(rec.changed_allowed, ["action", "rationale"]),
+    },
+  };
+  assert.deepEqual(validateDecisions(b, signed), []);
 });

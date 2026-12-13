@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any
 
@@ -1097,12 +1098,21 @@ def test_upload_review_sends_bundle_and_candidate_over_https(
     (request,) = sent
     assert request.full_url == "https://trading.llmat.dev/api/upload"
     assert request.get_header("Authorization") == "Bearer secret"
+    assert request.get_header("User-agent") == automation.UPLOAD_USER_AGENT
     body = json.loads(request.data)
     assert body["review_id"] == short
     assert body["bundle"]["added"][0]["name"] == "get_bond_quotes"
 
     with pytest.raises(AutomationError, match="https"):
         automation.upload_review(review_dir, short, manifest_path, "http://x", token, opener=opener)
+
+    def refusing(request: Any, timeout: float) -> Response:
+        raise urllib.error.HTTPError(request.full_url, 403, "Forbidden", {}, None)  # type: ignore[arg-type]
+
+    with pytest.raises(AutomationError, match="HTTP 403"):
+        automation.upload_review(
+            review_dir, short, manifest_path, "https://trading.llmat.dev", token, opener=refusing
+        )
     token.chmod(0o644)
     with pytest.raises(AutomationError, match="chmod 600"):
         automation.upload_review(

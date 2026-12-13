@@ -39,6 +39,13 @@ that carries them.
   every job of `manifest-refresh.yml` is GitHub-hosted. The review site
   accepts GitHub OIDC tokens from GitHub-hosted runners only, and the
   classified review is uploaded by the hosted job, not by the Mac.
+- `auto-release.yml` runs on the push a merge makes on `main` instead of on
+  the pull request's `closed` event, and its tagging job uses the
+  `manifest-automation` environment, so the Release App key can also be kept
+  where only `main` reads it.
+- DESIGN.md §6.3 describes the automation that exists and states the trust
+  order plainly: repository write access is the root of trust; the passkey
+  defends against the review site, not against GitHub.
 - Trading floor (`rh_mcp.trading_floor`): order-ticket argument names are now
   refused at any depth of the call arguments and of a declared input schema,
   not only at the top level, and a name that acts on a position without a

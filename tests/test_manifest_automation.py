@@ -532,6 +532,16 @@ def test_release_requires_bot_identity_current_approval_and_narrow_diff() -> Non
     assert "scripts/verify_release_pr.py" in coordinator
     assert "git rev-parse" in coordinator
     assert "refusing to move or replace existing tag" in coordinator
+    # Runs as refs/heads/main, so the tag-writing key can sit in an environment
+    # that only main may use; a pull_request run could not read it there.
+    trigger, jobs = coordinator.split("jobs:", 1)
+    assert "push:\n    branches: [main]" in trigger
+    assert "pull_request:" not in trigger
+    find, tag = jobs.split("\n  tag:\n", 1)
+    assert "secrets." not in find
+    assert "environment: manifest-automation" in tag
+    assert "needs.find.outputs.pr != ''" in tag
+    assert ".merge_commit_sha == env.HEAD_SHA" in find
     assert "gh release create" in release
     assert "gh attestation verify" in release
     assert "release ref must be an annotated tag" in release

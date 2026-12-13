@@ -270,6 +270,11 @@ Cloudflare Access, takes the decisions, and has you sign them with a passkey.
 GitHub Actions verifies that signature against `.github/reviewer-passkeys.json`
 and opens the manifest PR. See `review-site/README.md`.
 
+The passkey protects against a compromised review site, not against a
+compromised GitHub account: write access to this repository is the root of
+trust for everything above. DESIGN.md §6.3 spells out who is trusted with
+what.
+
 One-time repository setup:
 
 1. On the Mac whose login Keychain contains the `rh-mcp` credential, keep a
@@ -280,8 +285,8 @@ One-time repository setup:
 2. Create a PR GitHub App with repository permissions **Contents: read/write**
    and **Pull requests: read/write**, install it only on `likefudan/rh-mcp`, and
    configure `RH_MCP_BOT_APP_CLIENT_ID` as an Actions variable,
-   `RH_MCP_BOT_APP_PRIVATE_KEY` as a secret, and its exact bot login (including
-   `[bot]`) as `RH_MCP_BOT_LOGIN`.
+   `RH_MCP_BOT_APP_PRIVATE_KEY` as a secret (see step 4 for where), and its
+   exact bot login (including `[bot]`) as `RH_MCP_BOT_LOGIN`.
 3. Configure the private key corresponding to
    `.github/manifest-observation-cert.pem` as the
    `RH_MCP_OBSERVATION_DECRYPT_KEY` Actions secret. It is used only by the
@@ -289,7 +294,10 @@ One-time repository setup:
 4. Create a separate Release GitHub App with only **Contents: read/write**.
    Configure `RH_MCP_RELEASE_APP_CLIENT_ID` and
    `RH_MCP_RELEASE_APP_PRIVATE_KEY` the same way. The separate identity means
-   a PR-writing token cannot mint a release tag.
+   a PR-writing token cannot mint a release tag. Keep both App private keys
+   as secrets of the `manifest-automation` environment, restricted to the
+   `main` branch, not as repository secrets: a workflow file pushed on any
+   other branch can read a repository secret and cannot read these.
 5. Enable auto-merge and protect `main`: require one owner approval, dismiss
    stale approvals after new commits, require both CI interpreter jobs and the
    package job, require conversations to be resolved, and grant neither App a
@@ -311,9 +319,10 @@ stderr never leaves the Mac: it overwrites
 diagnostic, and removes a stale diagnostic after the next successful discovery.
 
 After an ordinary refresh PR is approved and its required checks pass, GitHub
-auto-merges it. `.github/workflows/auto-release.yml` re-checks the App identity,
-current approval, exact file allowlist and one-patch version bump before the
-separate Release App creates an annotated tag. The tag workflow then rebuilds,
+auto-merges it. `.github/workflows/auto-release.yml` runs on the resulting push
+to `main`, finds the merged automation PR behind that commit, and re-checks
+the App identity, current approval, exact file allowlist and one-patch version
+bump before the separate Release App creates an annotated tag. The tag workflow then rebuilds,
 tests, attests, publishes and downloads the GitHub release assets to verify
 their checksums. Existing tags and releases are never moved or overwritten.
 

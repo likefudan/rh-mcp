@@ -10,9 +10,11 @@ allowed one) are staged in the page, signed once with the passkey
 (`kind: permission_change`), and applied by
 `.github/workflows/manifest-permission-apply.yml` →
 `scripts/review_approval.py apply-permissions`, which re-checks every rule
-(trading-shaped tools never open; only `disposition` changes) and opens a PR
-for the owner's approval. Like any manifest change it takes effect after
-merge and release.
+(trading-shaped tools never open; only `disposition` changes) and opens a PR.
+By the owner's decision of 2026-12-12 the workflow approves that PR itself
+once the signature verifies, and it merges and is released without a further
+click on GitHub. A changed tool set from the hourly refresh still needs the
+owner's approval on GitHub.
 Discovery stays on the Mac: the Robinhood token can trade, so it never leaves
 the Keychain. The site only ever sees tool **schemas**.
 
@@ -33,6 +35,7 @@ reviewer ──(Cloudflare Access + passkey)──▶ page: decide, sign with pa
 
 | Compromised | Can | Cannot |
 |---|---|---|
+| A GitHub account or token that can merge to `main` | change the manifest, the workflows and the passkey list; this is the root of trust and the passkey does not defend it | nothing here stops it; a trading-shaped tool additionally needs a change to `rh_mcp.trading_floor`, which is ordinary code in the same repository |
 | Worker / R2 / Cloudflare account | withhold or replay a review, show a misleading page | forge or alter a signed decision (key is on your device; public key is in git), allow a trading-shaped tool, merge |
 | Write access to the repository | dispatch `manifest-refresh.yml` with a made-up observation, which adds a fake pending review | approve it |
 | A GitHub OIDC token (10 min, minted per job) | upload (only `manifest-refresh.yml` on main) or read an approval (only `manifest-review-apply.yml` on main) | approve |

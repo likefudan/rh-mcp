@@ -461,6 +461,7 @@ def _github_oidc_token(audience: str, open_url: Any) -> str | None:
 
 DEFAULT_UPLOAD_TOKEN = Path.home() / "Library/Application Support/rh-mcp/review-upload-token"
 MAX_UPLOAD_BYTES = 8 * 1024 * 1024
+UPLOAD_USER_AGENT = "rh-mcp-review-upload"
 
 
 def upload_review(
@@ -483,6 +484,7 @@ def upload_review(
     it cannot approve or read approvals. The candidate travels with the bundle
     because the approval workflow needs it after the observation is gone.
     """
+    import urllib.error
     import urllib.request
 
     from tool_review import build_bundle
@@ -518,11 +520,20 @@ def upload_review(
         site_url.rstrip("/") + "/api/upload",
         data=body,
         method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            # Cloudflare's Browser Integrity Check refuses urllib's default
+            # "Python-urllib/3.x" before the Worker ever sees the request.
+            "User-Agent": UPLOAD_USER_AGENT,
+        },
     )
     try:
         with open_url(request, timeout=30) as response:
             status = getattr(response, "status", 200)
+    except urllib.error.HTTPError as exc:
+        # The status code is safe to report; the body never is.
+        raise AutomationError(f"review upload failed with HTTP {exc.code}") from None
     except Exception as exc:  # noqa: BLE001 - reported by class only, never the body
         raise AutomationError(f"review upload failed ({type(exc).__name__})") from None
     if status not in (200, 201):

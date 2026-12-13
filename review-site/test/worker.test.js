@@ -246,3 +246,66 @@ test("a passkey-signed permission change is stored and dispatches the permission
   deps.fetchCerts = async () => wrong.certs;
   assert.equal((await handle(req(`/api/ci/changes/${CH}/approval`, { headers: { Authorization: `Bearer ${wrong.token}` } }), env, deps)).status, 401);
 });
+
+test("a passkey-signed research check dispatches ainvest and takes its result back over OIDC", async () => {
+  const { env, deps, passkey } = await setup();
+  env.GITHUB_REPO = "likefudan/rh-mcp";
+  const calls = [];
+  deps.dispatch = async (_env, id, workflow, inputs, repo) => { calls.push({ id, workflow, inputs, repo }); return { ok: true }; };
+  const access = await signedAccessToken();
+  deps.fetchCerts = async () => access.certs;
+  const h = { "Cf-Access-Jwt-Assertion": access.token, Origin: ORIGIN };
+  const RQ = "00112233445566ff";
+  const signed = {
+    kind: "research_live_check",
+    repo: "likefudan/ainvest",
+    request_id: RQ,
+    mode: "wiring",
+    issued_at: new Date().toISOString(),
+  };
+  const post = async (s, assertion) => handle(req("/api/research/runs", { method: "POST", headers: h, body: { signed: s, assertion } }), env, deps);
+
+  const old = { ...signed, issued_at: new Date(Date.now() - 20 * 60 * 1000).toISOString() };
+  assert.equal((await post(old, await sign(passkey, old))).status, 422, "stale requests are refused");
+  const wide = { ...signed, mode: "everything" };
+  assert.equal((await post(wide, await sign(passkey, wide))).status, 422);
+  const extra = { ...signed, budget: 100 };
+  assert.equal((await post(extra, await sign(passkey, extra))).status, 422);
+  assert.equal((await post(signed, await sign(passkey, { ...signed, mode: "suite" }))).status, 403, "signature must cover the request");
+
+  const ok = await post(signed, await sign(passkey, signed));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(calls, [{ id: RQ, workflow: "research-live-check.yml", inputs: { request_id: RQ, mode: "wiring" }, repo: "likefudan/ainvest" }]);
+  assert.equal((await post(signed, await sign(passkey, signed))).status, 409, "an id is used once");
+
+  const ref = "likefudan/ainvest/.github/workflows/research-live-check.yml@refs/heads/main";
+  const as = async (claims) => { const t = await githubOidcToken({ repository: "likefudan/ainvest", job_workflow_ref: ref, runner_environment: "github-hosted", ...claims }); deps.fetchCerts = async () => t.certs; return { Authorization: `Bearer ${t.token}` }; };
+
+  assert.equal((await handle(req(`/api/research-runs/${RQ}/approval`), env, deps)).status, 401);
+  assert.equal((await handle(req(`/api/research-runs/${RQ}/approval`, { headers: await as({ repository: "likefudan/rh-mcp", job_workflow_ref: "likefudan/rh-mcp/.github/workflows/research-live-check.yml@refs/heads/main" }) }), env, deps)).status, 401, "rh-mcp workflows cannot read it");
+  const approval = await handle(req(`/api/research-runs/${RQ}/approval`, { headers: await as({}) }), env, deps);
+  assert.equal(approval.status, 200);
+  const body = await approval.json();
+  assert.equal(body.format, "ainvest-research-run/1");
+  assert.deepEqual(body.signed, signed);
+  assert.deepEqual(Object.keys(body.assertion).sort(), ["authenticator_data", "client_data_json", "credential_id", "signature"]);
+
+  const result = {
+    format: "ainvest-research-result/1",
+    run_url: "https://github.com/likefudan/ainvest/actions/runs/123",
+    outcome: "success",
+    summary: { status: "passed", mode: "wiring", total_cost_usd: "0.12", cases: [{ case_id: "c1", status: "ok", passed: true, cost_usd: "0.12" }] },
+  };
+  const postResult = async (value, headers) => handle(req(`/api/research-runs/${RQ}/result`, { method: "POST", headers, body: value }), env, deps);
+  assert.equal((await postResult(result, {})).status, 401);
+  assert.equal((await postResult({ ...result, run_url: "https://evil.example/x" }, await as({}))).status, 400);
+  assert.equal((await postResult({ ...result, summary: { pad: "x".repeat(70 * 1024) } }, await as({}))).status, 400, "64 KB cap");
+  assert.equal((await postResult(result, await as({}))).status, 201);
+
+  deps.fetchCerts = async () => access.certs;
+  const list = await (await handle(req("/api/research/runs", { headers: h }), env, deps)).json();
+  assert.equal(list.runs[0].id, RQ);
+  assert.equal(list.runs[0].state, "finished");
+  assert.equal(list.runs[0].result.summary.total_cost_usd, "0.12");
+  assert.equal((await handle(req(`/api/research/runs/${RQ}/dispatch`, { method: "POST", headers: h }), env, deps)).status, 409, "a finished run is not re-dispatched");
+});

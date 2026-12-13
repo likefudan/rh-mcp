@@ -214,6 +214,8 @@ function renderNav() {
     el("div", { class: "group" }, "审核"),
     link("#/reviews", "⚑", "新工具审核", c && c.pending ? c.pending : null, r.startsWith("#/review")),
     link("#/history", "☰", "审核记录", null, r === "#/history"),
+    el("div", { class: "group" }, "ainvest"),
+    link("#/research", "✦", "研究检查", null, r === "#/research"),
     el("div", { class: "group" }, "账户"),
     link("#/settings", "⚙", "设置与 passkey", null, r === "#/settings"),
   );
@@ -405,7 +407,7 @@ async function showPending() {
         el("h1", {}, "已签名提交"),
         el("div", { class: "card" },
           el("p", {}, result.dispatched
-            ? "GitHub Actions 正在验证签名并开 PR（编号 " + result.id + "）。请到 GitHub 上批准合并；合并并发布新版本后，改动生效。"
+            ? "GitHub Actions 正在验证签名并开 PR（编号 " + result.id + "），测试通过后自动合并并发布新版本，ainvest 随后自动跟进。"
             : "已签名保存，但通知 GitHub 失败：" + result.error + "。可以在「审核记录」里重试。"),
           el("p", {}, el("a", { href: "https://github.com/likefudan/rh-mcp/pulls", target: "_blank", rel: "noopener" }, "打开 GitHub PR 列表 ↗"))));
     } catch (error) {
@@ -428,7 +430,7 @@ async function showPending() {
   submitButton.addEventListener("click", () => submit(submitButton));
   renderFor(seq, 
     el("h1", {}, "待提交改动"),
-    el("p", { class: "sub-title" }, "所有改动一起签一次名。签名后 GitHub 会自动开一个 PR，你在 GitHub 上批准合并、发布新版本后生效。"),
+    el("p", { class: "sub-title" }, "所有改动一起签一次名。签名后 GitHub 自动开 PR，测试通过就自动合并并发布新版本。"),
     staged.size
       ? [el("table", {},
           el("thead", {}, el("tr", {}, el("th", {}, "工具"), el("th", {}, "改动"), el("th", {}, "理由"), el("th", {}, ""))),
@@ -680,6 +682,93 @@ async function showReview(id) {
   );
 }
 
+// ---------------------------------------------------------------- research checks
+
+const RESEARCH_MODES = [
+  ["wiring", "连通检查", "1 个用例，预算上限 0.50 美元"],
+  ["suite", "完整用例集", "7 个用例，预算上限 5 美元"],
+];
+const RUN_STATE = { approved: "已签名", dispatched: "运行中", finished: "已完成" };
+
+function researchCases(summary) {
+  const cases = Array.isArray(summary && summary.cases) ? summary.cases : [];
+  if (!cases.length) return null;
+  return el("table", { style: "margin-top:8px" },
+    el("thead", {}, el("tr", {}, el("th", {}, "用例"), el("th", {}, "结果"), el("th", {}, "错误码"), el("th", {}, "费用 (USD)"))),
+    el("tbody", {}, cases.map((c) => el("tr", {},
+      el("td", {}, el("div", { class: "name" }, String(c.case_id || "—"))),
+      el("td", {}, c.passed === true ? "✓ 通过" : c.passed === false ? "✗ 未通过" : String(c.status || "—")),
+      el("td", {}, String(c.error_code || "")),
+      el("td", {}, c.cost_usd != null ? String(c.cost_usd) : "—")))));
+}
+
+function researchRunCard(run, onRetry) {
+  const summary = run.result && run.result.summary;
+  const status = summary && summary.status ? String(summary.status) : (RUN_STATE[run.state] || run.state);
+  return el("div", { class: "card" },
+    el("div", { class: "row" },
+      el("strong", {}, (RESEARCH_MODES.find(([k]) => k === run.mode) || [run.mode, run.mode])[1]),
+      el("span", { class: "muted" }, run.id + " · " + String(run.approved_at || "").replace("T", " ").slice(0, 16) + " UTC"),
+      el("span", { style: "margin-left:auto" }, status)),
+    summary && summary.total_cost_usd != null ? el("div", { class: "muted" }, "总费用：" + summary.total_cost_usd + " 美元") : null,
+    run.dispatch_error ? el("div", { class: "callout" }, "通知 GitHub 失败：" + run.dispatch_error, " ",
+      el("button", { onclick: () => onRetry(run.id) }, "重试")) : null,
+    researchCases(summary),
+    run.run_url ? el("p", {}, el("a", { href: run.run_url, target: "_blank", rel: "noopener" }, "打开 GitHub 运行记录 ↗")) : null);
+}
+
+async function showResearch() {
+  const seq = routeSeq;
+  const [config, list] = await Promise.all([api("/api/config"), api("/api/research/runs")]);
+  const msg = el("div", { class: "message" });
+  let mode = "wiring";
+  const choice = el("div", { class: "row" }, RESEARCH_MODES.map(([key, label, hint]) => {
+    const input = el("input", { type: "radio", name: "mode", value: key });
+    if (key === mode) input.checked = true;
+    input.addEventListener("change", () => { mode = key; });
+    return el("label", { class: "card", style: "flex:1;cursor:pointer" }, input, " ", el("strong", {}, label), el("div", { class: "muted" }, hint));
+  }));
+  async function retry(id) {
+    try { await api("/api/research/runs/" + id + "/dispatch", { method: "POST" }); } catch (error) { alert2("重试失败：" + error.message); }
+    if (seq === routeSeq) showResearch();
+  }
+  async function start(button) {
+    button.disabled = true;
+    msg.replaceChildren(el("div", { class: "muted" }, "请用 passkey 确认…"));
+    const payload = {
+      kind: "research_live_check",
+      repo: "likefudan/ainvest",
+      request_id: newChangeId(),
+      mode,
+      issued_at: new Date().toISOString().replace(/[.][0-9]+Z$/, "Z"),
+    };
+    try {
+      const assertion = await signWithPasskey(payload, config);
+      const result = await api("/api/research/runs", { method: "POST", body: JSON.stringify({ signed: payload, assertion }) });
+      msg.replaceChildren(el("div", { class: "callout info" }, result.dispatched
+        ? "已签名并启动（编号 " + result.id + "）。GitHub 会先核对签名，再运行检查，结果会回到这个页面。"
+        : "已签名保存，但通知 GitHub 失败：" + result.error + "。可以在下面重试。"));
+      setTimeout(() => { if (seq === routeSeq) showResearch(); }, 1500);
+    } catch (error) {
+      button.disabled = false;
+      const problems = error.body && error.body.problems;
+      msg.replaceChildren(el("div", { class: "callout" }, "启动失败：" + error.message,
+        problems ? el("ul", {}, problems.map((p) => el("li", {}, p))) : null));
+    }
+  }
+  const startButton = el("button", { class: "primary" }, "用 passkey 签名并启动");
+  startButton.addEventListener("click", () => start(startButton));
+  const refresh = el("button", { onclick: () => showResearch() }, "刷新");
+  renderFor(seq,
+    el("h1", {}, "ainvest 研究检查"),
+    el("p", { class: "sub-title" }, "用真实 Claude 模型跑一次有预算上限的研究检查。每次都要你的 passkey 签名；GitHub 工作流会自己核对签名后才拿到 API 密钥。签名 15 分钟内有效。"),
+    choice,
+    el("div", { class: "row", style: "margin-top:12px" }, startButton),
+    msg,
+    el("div", { class: "row", style: "margin-top:24px" }, el("h2", { style: "margin:0" }, "运行记录"), refresh),
+    list.runs.length ? list.runs.map((run) => researchRunCard(run, retry)) : el("div", { class: "card empty" }, "还没有运行过。"));
+}
+
 // ---------------------------------------------------------------- router
 
 async function route() {
@@ -698,6 +787,7 @@ async function route() {
     else if (parts[1] === "review" && /^[0-9a-f]{16}$/.test(parts[2] || "")) await showReview(parts[2]);
     else if (currentRoute === "#/history") await showHistory();
     else if (currentRoute === "#/settings") await showSettings();
+    else if (currentRoute === "#/research") await showResearch();
     else await showOverview();
   } catch (error) {
     app.replaceChildren(el("div", { class: "callout" }, "出错了：" + error.message));

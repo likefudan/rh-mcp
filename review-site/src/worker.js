@@ -23,10 +23,16 @@ import {
   verifyGithubOidc,
   gatewaySummary,
   validatePermissionChange,
+  RESEARCH_APPROVAL_FORMAT,
+  RESEARCH_REPO,
+  RESEARCH_WORKFLOW,
+  validateResearchRequest,
+  validateResearchResult,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
 const MAX_APPROVAL = 256 * 1024;
+const MAX_RESEARCH_RESULT = 64 * 1024;
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
@@ -91,13 +97,13 @@ async function requireReviewer(request, env, deps) {
 // A GitHub Actions job proves itself with an OIDC token for this site, minted
 // for one named workflow on main. The optional shared tokens still work, for
 // a setup that cannot use OIDC.
-async function githubJob(request, env, deps, workflow, selfHosted) {
+async function githubJob(request, env, deps, workflow, selfHosted, repository = env.GITHUB_REPO) {
   const header = request.headers.get("Authorization") || "";
   if (!header.startsWith("Bearer ")) return false;
   try {
     await verifyGithubOidc(header.slice(7), {
       audience: env.ORIGIN,
-      repository: env.GITHUB_REPO,
+      repository,
       workflow,
       selfHosted,
       fetchCerts: deps.fetchCerts,
@@ -274,9 +280,101 @@ async function handleCheck(request, env, id) {
   return json({ problems: validateDecisions(bundle, body?.signed ?? {}) });
 }
 
-export async function dispatchWorkflow(env, id, workflow = "manifest-review-apply.yml", inputs = { review_id: id }) {
+// --- ainvest research live checks -----------------------------------------
+
+async function handleResearchStart(request, env, reviewer, deps) {
+  let body;
+  try {
+    body = await readJson(request, MAX_APPROVAL);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const signed = body?.signed;
+  const problems = validateResearchRequest(signed);
+  if (problems.length) return json({ error: "the request is not acceptable", problems }, 422);
+  const id = signed.request_id;
+  if (await getJson(env, `research/${id}/status.json`)) return fail(409, "this request id was already used");
+  let passkey;
+  try {
+    passkey = await verifyAssertion(signed, body.assertion, registry(env));
+  } catch (error) {
+    return fail(403, `signature rejected: ${error.message}`);
+  }
+  const a = body.assertion;
+  await putJson(env, `research/${id}/approval.json`, {
+    format: RESEARCH_APPROVAL_FORMAT,
+    signed,
+    assertion: {
+      credential_id: a.credential_id,
+      authenticator_data: a.authenticator_data,
+      client_data_json: a.client_data_json,
+      signature: a.signature,
+    },
+  });
+  await putJson(env, `research/${id}/status.json`, {
+    state: "approved",
+    mode: signed.mode,
+    approved_at: new Date().toISOString(),
+    approved_by: passkey.name,
+    access_email: reviewer,
+  });
+  return dispatchResearch(env, id, deps);
+}
+
+async function dispatchResearch(env, id, deps) {
+  const status = await getJson(env, `research/${id}/status.json`);
+  if (!status) return fail(404, "no such research run");
+  if (status.result_at) return fail(409, "this run already reported a result");
+  const result = await deps.dispatch(env, id, RESEARCH_WORKFLOW, { request_id: id, mode: status.mode }, RESEARCH_REPO);
+  const { dispatch_error: _previous, ...rest } = status;
+  await putJson(env, `research/${id}/status.json`, result.ok
+    ? { ...rest, state: "dispatched", dispatched_at: new Date().toISOString() }
+    : { ...rest, dispatch_error: result.error });
+  return result.ok
+    ? json({ ok: true, dispatched: true, id })
+    : json({ ok: true, dispatched: false, id, error: result.error }, 202);
+}
+
+async function handleResearchList(env) {
+  const listed = await env.REVIEWS.list({ prefix: "research/", delimiter: "/" });
+  const runs = [];
+  for (const prefix of listed.delimitedPrefixes || []) {
+    const id = prefix.split("/")[1];
+    const status = await getJson(env, `research/${id}/status.json`);
+    if (!status) continue;
+    const result = status.result_at ? await getJson(env, `research/${id}/result.json`) : null;
+    runs.push({ id, ...status, result });
+  }
+  runs.sort((a, b) => String(b.approved_at).localeCompare(String(a.approved_at)));
+  return json({ runs });
+}
+
+async function handleResearchResult(request, env, id) {
+  const status = await getJson(env, `research/${id}/status.json`);
+  if (!status) return fail(404, "no such research run");
+  let result;
+  try {
+    result = validateResearchResult(await readJson(request, MAX_RESEARCH_RESULT));
+  } catch (error) {
+    return fail(400, error.message === "too large" ? "result is larger than 64 KB" : error.message);
+  }
+  await putJson(env, `research/${id}/result.json`, result);
+  const { dispatch_error: _previous, ...rest } = status;
+  await putJson(env, `research/${id}/status.json`, {
+    ...rest,
+    state: "finished",
+    result_at: new Date().toISOString(),
+    outcome: result.outcome,
+    run_url: result.run_url,
+  });
+  return json({ ok: true }, 201);
+}
+
+export async function dispatchWorkflow(
+  env, id, workflow = "manifest-review-apply.yml", inputs = { review_id: id }, repository = env.GITHUB_REPO,
+) {
   const response = await fetch(
-    `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows/${workflow}/dispatches`,
+    `https://api.github.com/repos/${repository}/actions/workflows/${workflow}/dispatches`,
     {
       method: "POST",
       headers: {
@@ -334,6 +432,22 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
     return value ? json(value) : fail(404, "not found");
   }
 
+  // ainvest's research workflow, proven by its own OIDC token. Cloudflare
+  // Access must let this path through; the token is the only credential.
+  const ciResearch = path.match(/^\/api\/research-runs\/([0-9a-f]{16})\/(approval|result)$/);
+  if (ciResearch) {
+    const [, id, what] = ciResearch;
+    if ((what === "approval" && method !== "GET") || (what === "result" && method !== "POST")) {
+      return fail(405, "method not allowed");
+    }
+    if (!(await githubJob(request, env, deps, RESEARCH_WORKFLOW, false, RESEARCH_REPO))) {
+      return fail(401, "unauthorized");
+    }
+    if (what === "result") return handleResearchResult(request, env, id);
+    const value = await getJson(env, `research/${id}/approval.json`);
+    return value ? json(value) : fail(404, "not found");
+  }
+
   // Everything else is the reviewer's, behind Access. A state-changing request
   // must also come from this origin, so another site cannot ride the cookie.
   if (method !== "GET" && request.headers.get("Origin") !== env.ORIGIN) {
@@ -368,6 +482,10 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
   if (method === "POST" && path === "/api/changes") return handlePermissionChange(request, env, reviewer, deps);
   const change = path.match(/^\/api\/changes\/([0-9a-f]{16})\/dispatch$/);
   if (change && method === "POST") return dispatchChange(env, change[1], deps);
+  if (method === "GET" && path === "/api/research/runs") return handleResearchList(env);
+  if (method === "POST" && path === "/api/research/runs") return handleResearchStart(request, env, reviewer, deps);
+  const research = path.match(/^\/api\/research\/runs\/([0-9a-f]{16})\/dispatch$/);
+  if (research && method === "POST") return dispatchResearch(env, research[1], deps);
   if (method === "GET" && path === "/api/gateway") {
     try {
       return json(gatewaySummary(await deps.fetchManifest(env)));

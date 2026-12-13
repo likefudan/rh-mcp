@@ -320,3 +320,51 @@ export function validatePermissionChange(summary, signed) {
   }
   return problems;
 }
+
+// ---------------------------------------------------------------------------
+// ainvest research live checks: the owner starts a budget-capped real-model
+// run with a passkey. ainvest's workflow verifies the signature itself
+// (scripts/research_run_approval.py), so these checks only keep junk out.
+
+export const RESEARCH_KIND = "research_live_check";
+export const RESEARCH_REPO = "likefudan/ainvest";
+export const RESEARCH_WORKFLOW = "research-live-check.yml";
+export const RESEARCH_APPROVAL_FORMAT = "ainvest-research-run/1";
+export const RESEARCH_RESULT_FORMAT = "ainvest-research-result/1";
+export const RESEARCH_MODES = ["wiring", "suite"];
+const RESEARCH_MAX_AGE_MS = 15 * 60 * 1000;
+const RESEARCH_MAX_SKEW_MS = 2 * 60 * 1000;
+
+export function validateResearchRequest(signed, now = Date.now()) {
+  const problems = [];
+  const need = (ok, message) => ok || problems.push(message);
+  if (!signed || typeof signed !== "object") return ["the request is not an object"];
+  need(
+    JSON.stringify(Object.keys(signed).sort()) === JSON.stringify(["issued_at", "kind", "mode", "repo", "request_id"]),
+    "the request must have exactly kind, repo, request_id, mode and issued_at",
+  );
+  need(signed.kind === RESEARCH_KIND, "this is not a research check");
+  need(signed.repo === RESEARCH_REPO, `the request must name ${RESEARCH_REPO}`);
+  need(REVIEW_ID.test(signed.request_id || ""), "request id must be 16 hex characters");
+  need(RESEARCH_MODES.includes(signed.mode), "mode must be wiring or suite");
+  const issued = Date.parse(signed.issued_at);
+  need(
+    typeof signed.issued_at === "string" && /Z$/.test(signed.issued_at) && !Number.isNaN(issued),
+    "issued_at must be a UTC ISO time ending in Z",
+  );
+  if (!Number.isNaN(issued)) {
+    need(issued <= now + RESEARCH_MAX_SKEW_MS && now - issued <= RESEARCH_MAX_AGE_MS, "the request is stale; sign again");
+  }
+  return problems;
+}
+
+// Keep only what the page shows from the run's JSON summary.
+export function validateResearchResult(body) {
+  if (!body || body.format !== RESEARCH_RESULT_FORMAT) throw new Error("not a research result");
+  if (typeof body.run_url !== "string" || !body.run_url.startsWith(`https://github.com/${RESEARCH_REPO}/actions/runs/`)) {
+    throw new Error("run_url must be this repository's Actions run");
+  }
+  if (typeof body.outcome !== "string") throw new Error("outcome missing");
+  if (!body.summary || typeof body.summary !== "object") throw new Error("summary missing");
+  return { format: body.format, run_url: body.run_url, outcome: body.outcome, summary: body.summary };
+}

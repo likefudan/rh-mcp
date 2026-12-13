@@ -299,7 +299,7 @@ test("a passkey-signed research check dispatches ainvest and takes its result ba
   const postResult = async (value, headers) => handle(req(`/api/research-runs/${RQ}/result`, { method: "POST", headers, body: value }), env, deps);
   assert.equal((await postResult(result, {})).status, 401);
   assert.equal((await postResult({ ...result, run_url: "https://evil.example/x" }, await as({}))).status, 400);
-  assert.equal((await postResult({ ...result, summary: { pad: "x".repeat(70 * 1024) } }, await as({}))).status, 400, "64 KB cap");
+  assert.equal((await postResult({ ...result, summary: { pad: "x".repeat(1100 * 1024) } }, await as({}))).status, 400, "1 MB cap");
   assert.equal((await postResult(result, await as({}))).status, 201);
 
   deps.fetchCerts = async () => access.certs;

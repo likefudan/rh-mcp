@@ -126,10 +126,13 @@ async function githubOidcToken(claims = {}) {
   const jwk = { ...(await crypto.subtle.exportKey("jwk", pair.publicKey)), kid: "gh1" };
   const enc = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
   const head = enc({ alg: "RS256", kid: "gh1" });
+  const repositoryIds = { "likefudan/rh-mcp": "1316938915", "likefudan/ainvest": "1310896837" };
   const body = enc({
     iss: "https://token.actions.githubusercontent.com",
     aud: ORIGIN,
     repository: "likefudan/rh-mcp",
+    repository_id: repositoryIds[claims.repository ?? "likefudan/rh-mcp"] ?? "1",
+    repository_owner_id: "14082835",
     ref: "refs/heads/main",
     event_name: "workflow_dispatch",
     job_workflow_ref: "likefudan/rh-mcp/.github/workflows/manifest-refresh.yml@refs/heads/main",
@@ -152,6 +155,8 @@ test("GitHub OIDC replaces the shared tokens, for the named workflow on main onl
   assert.equal((await upload(await use({ runner_environment: "github-hosted" }))).status, 401, "must be the probe Mac");
   assert.equal((await upload(await use({ ref: "refs/heads/feature" }))).status, 401, "must be main");
   assert.equal((await upload(await use({ repository: "someone/rh-mcp" }))).status, 401, "must be this repo");
+  assert.equal((await upload(await use({ repository_id: "999" }))).status, 401, "a re-registered repository name is another repository");
+  assert.equal((await upload(await use({ repository_owner_id: "999" }))).status, 401, "must be this owner");
   assert.equal((await upload(await use({ aud: "https://other.example" }))).status, 401, "must be for this site");
   assert.equal((await upload(await use({ job_workflow_ref: "likefudan/rh-mcp/.github/workflows/other.yml@refs/heads/main" }))).status, 401);
   assert.equal((await upload(await use({ exp: 1 }))).status, 401, "expired");
@@ -300,7 +305,12 @@ test("a passkey-signed research check dispatches ainvest and takes its result ba
   assert.equal((await postResult(result, {})).status, 401);
   assert.equal((await postResult({ ...result, run_url: "https://evil.example/x" }, await as({}))).status, 400);
   assert.equal((await postResult({ ...result, summary: { pad: "x".repeat(1100 * 1024) } }, await as({}))).status, 400, "1 MB cap");
+  assert.equal((await handle(req(`/api/research/runs/${RQ}/dispatch`, { method: "POST", headers: h }), env, deps)).status, 403, "re-dispatch is the reviewer's, not the workflow's");
+  deps.fetchCerts = async () => access.certs;
+  assert.equal((await handle(req(`/api/research/runs/${RQ}/dispatch`, { method: "POST", headers: h }), env, deps)).status, 409, "one approval starts one paid run");
+  assert.equal(calls.length, 1);
   assert.equal((await postResult(result, await as({}))).status, 201);
+  assert.equal((await postResult({ ...result, outcome: "failure" }, await as({}))).status, 409, "a result is written once");
 
   deps.fetchCerts = async () => access.certs;
   const list = await (await handle(req("/api/research/runs", { headers: h }), env, deps)).json();

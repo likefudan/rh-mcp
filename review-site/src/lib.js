@@ -209,6 +209,14 @@ export async function verifyAccessJwt(token, { teamDomain, audience, allowedEmai
 // copied between the Mac, GitHub and Cloudflare.
 export const GITHUB_OIDC_ISSUER = "https://token.actions.githubusercontent.com";
 
+// A repository name can be released and registered again by someone else; the
+// numeric ids cannot. Both are public and are checked beside the name.
+export const GITHUB_OWNER_ID = "14082835";
+export const GITHUB_REPOSITORY_IDS = {
+  "likefudan/rh-mcp": "1316938915",
+  "likefudan/ainvest": "1310896837",
+};
+
 export async function verifyGithubOidc(token, { audience, repository, workflow, selfHosted = false, fetchCerts }) {
   if (!token) throw new Error("no GitHub token");
   const [h, p, s] = token.split(".");
@@ -229,6 +237,10 @@ export async function verifyGithubOidc(token, { audience, repository, workflow, 
   const aud = Array.isArray(payload.aud) ? payload.aud : [payload.aud];
   if (!aud.includes(audience)) throw new Error("GitHub token audience mismatch");
   if (payload.repository !== repository) throw new Error("GitHub token is for another repository");
+  const repositoryId = GITHUB_REPOSITORY_IDS[repository];
+  if (!repositoryId || String(payload.repository_id) !== repositoryId || String(payload.repository_owner_id) !== GITHUB_OWNER_ID) {
+    throw new Error("GitHub token is for a repository with another id");
+  }
   if (payload.ref !== "refs/heads/main") throw new Error("GitHub token is not from main");
   if (payload.event_name !== "workflow_dispatch") throw new Error("GitHub token is not from a dispatched run");
   const expected = `${repository}/.github/workflows/${workflow}@refs/heads/main`;
@@ -247,7 +259,7 @@ export const PERMISSION_CHANGE_KIND = "permission_change";
 export const AINVEST_USES = new Set([
   "get_accounts", "get_portfolio", "get_equity_positions", "get_equity_orders",
   "get_equity_quotes", "get_equity_price_book", "get_equity_historicals",
-  "get_equity_fundamentals", "get_equity_tradability", "get_financials",
+  "get_equity_fundamentals", "get_equity_tradability", "get_financials", "search",
 ]);
 
 // A hint for the page only. The authority is `tool_review.classify_tool` and

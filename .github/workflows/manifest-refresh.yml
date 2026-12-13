@@ -105,6 +105,10 @@ jobs:
     needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # The bot App key belongs in this environment, which only `main` may use,
+    # so a workflow pushed on another branch cannot read it. Until the secret
+    # is moved there the repository-level one still resolves.
+    environment: manifest-automation
     steps:
       - name: Mint a repository-scoped bot token
         id: app
@@ -191,6 +195,10 @@ jobs:
     needs: discover
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The bot App key belongs in this environment, which only `main` may use,
+    # so a workflow pushed on another branch cannot read it. Until the secret
+    # is moved there the repository-level one still resolves.
+    environment: manifest-automation
     steps:
       - name: Mint a repository-scoped bot token
         id: app

@@ -1,0 +1,12 @@
+# What decides who may change the gateway's permissions, and what runs with
+# its secrets. The automated manifest PRs (manifest, tests/test_manifest.py,
+# README, DESIGN, CHANGELOG, pyproject, uv.lock, manifest-reviews/) are left
+# out on purpose: a passkey-signed change merges without a second approval.
+# This file only requests review until the `Main` ruleset turns on
+# "Require review from Code Owners".
+
+/.github/ @likefudan
+/scripts/ @likefudan
+/review-site/ @likefudan
+/contrib/ @likefudan
+/src/rh_mcp/trading_floor.py @likefudan

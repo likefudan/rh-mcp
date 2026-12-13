@@ -1,15 +1,21 @@
 // trading.llmat.dev — web review of Robinhood tool-surface changes.
 //
 // Trust model, in one place:
-//   * Pages and /api/reviews*   — Cloudflare Access (passkey-backed login),
-//                                 re-verified here from the Access JWT.
-//   * POST /api/upload          — the probe Mac's upload token. Can only add a
-//                                 pending review; cannot read or approve.
-//   * GET  /api/ci/...          — the approval workflow's token. Read-only.
-//   * POST .../approve          — Access *and* a WebAuthn signature by a
-//                                 registered passkey over the exact decisions.
+//   * Pages and reviewer APIs   — Cloudflare Access (email login), re-verified
+//                                 here from the Access JWT.
+//   * POST /api/upload          — GitHub OIDC token of manifest-refresh.yml on
+//                                 main, on the self-hosted probe Mac. Can only
+//                                 add a pending review; cannot read or approve.
+//   * GET  /api/ci/...          — GitHub OIDC token of the matching apply
+//                                 workflow on main. Read-only.
+//   * /api/research-runs/...    — GitHub OIDC token of ainvest's
+//                                 research-live-check.yml on main.
+//     Access lets those three path prefixes through; the OIDC token is their
+//     only credential.
+//   * Approving, changing permissions, starting a research check — Access
+//     *and* a WebAuthn signature by a registered passkey over the exact payload.
 // The site never edits the manifest. It stores the signed approval and asks
-// GitHub Actions to verify it again and open a PR.
+// GitHub Actions to verify it again against the public keys in the repository.
 
 import { APP_JS, INDEX_HTML, REGISTER_JS } from "./ui.js";
 import {
@@ -67,12 +73,32 @@ function bearer(request, secret) {
   return Boolean(secret) && header.startsWith("Bearer ") && timingSafeEqual(header.slice(7), secret);
 }
 
+// The limit is in bytes, and the body is dropped as soon as it passes it.
 async function readJson(request, limit) {
   const length = Number(request.headers.get("Content-Length") || "0");
   if (length > limit) throw new Error("too large");
-  const text = await request.text();
-  if (text.length > limit) throw new Error("too large");
-  return JSON.parse(text);
+  const chunks = [];
+  let size = 0;
+  if (request.body) {
+    const reader = request.body.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > limit) {
+        await reader.cancel();
+        throw new Error("too large");
+      }
+      chunks.push(value);
+    }
+  }
+  const bytes = new Uint8Array(size);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
 }
 
 async function getJson(env, key) {
@@ -326,6 +352,9 @@ async function dispatchResearch(env, id, deps) {
   const status = await getJson(env, `research/${id}/status.json`);
   if (!status) return fail(404, "no such research run");
   if (status.result_at) return fail(409, "this run already reported a result");
+  // Each dispatch is a paid run and the signature stays valid for 15 minutes,
+  // so one approval starts one run. Only a dispatch GitHub refused is retried.
+  if (status.dispatched_at) return fail(409, "this run was already started; sign a new request to run again");
   const result = await deps.dispatch(env, id, RESEARCH_WORKFLOW, { request_id: id, mode: status.mode }, RESEARCH_REPO);
   const { dispatch_error: _previous, ...rest } = status;
   await putJson(env, `research/${id}/status.json`, result.ok
@@ -353,6 +382,9 @@ async function handleResearchList(env) {
 async function handleResearchResult(request, env, id) {
   const status = await getJson(env, `research/${id}/status.json`);
   if (!status) return fail(404, "no such research run");
+  // One result per run, and only for a run this site started.
+  if (status.result_at) return fail(409, "this run already reported a result");
+  if (!status.dispatched_at) return fail(409, "this run was not started by the site");
   let result;
   try {
     result = validateResearchResult(await readJson(request, MAX_RESEARCH_RESULT));

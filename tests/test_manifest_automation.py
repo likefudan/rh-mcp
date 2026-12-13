@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import copy
 import json
-import urllib.error
 import re
 import subprocess
 import sys
+import urllib.error
 from pathlib import Path
 from typing import Any
 

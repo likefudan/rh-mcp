@@ -66,12 +66,20 @@ TRADING_VERB_TOKENS: Final[frozenset[str]] = frozenset(
     }
 )
 
+# Tokens that act on a position without naming an order. They are refused
+# only when the name is not a plain `get_`/`list_` read, so `get_buy_sell_ratings`
+# and `get_market_close` stay reviewable while `close_position` and `buy_crypto`
+# do not: such a tool needs no order-ticket argument to trade.
+POSITION_ACTION_TOKENS: Final[frozenset[str]] = frozenset(
+    {"buy", "sell", "close", "roll", "convert", "redeem"}
+)
+
 # Tokens naming an order. An order-named tool is trading-shaped unless it is a
 # plain `get_`/`list_` read of order history (`get_equity_orders`).
 ORDER_NOUN_TOKENS: Final[frozenset[str]] = frozenset({"order", "orders", "trade", "trades"})
 READ_PREFIX_TOKENS: Final[frozenset[str]] = frozenset({"get", "list"})
 
-# Top-level argument keys that only an order ticket needs. None of the 46
+# Argument keys, at any depth, that only an order ticket needs. None of the 46
 # allowed tools declares any of them; every equity/option/crypto order tool
 # declares several.
 ORDER_ARGUMENT_NAMES: Final[frozenset[str]] = frozenset(
@@ -115,6 +123,9 @@ def trading_name_reasons(name: str) -> tuple[str, ...]:
     nouns = sorted(set(tokens) & ORDER_NOUN_TOKENS)
     if nouns and (not tokens or tokens[0] not in READ_PREFIX_TOKENS):
         reasons.append(f"name refers to {', '.join(nouns)} without a read prefix")
+    actions = sorted(set(tokens) & POSITION_ACTION_TOKENS)
+    if actions and tokens[0] not in READ_PREFIX_TOKENS:
+        reasons.append(f"name acts on a position without a read prefix: {', '.join(actions)}")
     return tuple(reasons)
 
 
@@ -123,14 +134,64 @@ def order_argument_names(names: Iterable[str]) -> tuple[str, ...]:
     return tuple(sorted({name for name in names if name.lower() in ORDER_ARGUMENT_NAMES}))
 
 
+# The walks below are iterative, so depth costs nothing, and bounded by the
+# number of nodes visited, so a self-referencing Python object cannot spin
+# them. Past the bound the floor refuses rather than stop looking; the
+# transport's own size and depth limits (DESIGN §8) are far below it.
+_MAX_NODES: Final = 200_000
+
+
+def _schema_property_names(schema: Any) -> Iterable[str]:
+    """Property names a schema declares at any depth (objects and array items)."""
+    stack: list[Any] = [schema]
+    visited = 0
+    while stack:
+        node = stack.pop()
+        if not isinstance(node, Mapping):
+            continue
+        visited += 1
+        if visited > _MAX_NODES:
+            raise ValueError("schema is too large to check")
+        properties = node.get("properties")
+        if isinstance(properties, Mapping):
+            for key, value in properties.items():
+                yield str(key)
+                stack.append(value)
+        for keyword in ("items", "additionalProperties"):
+            stack.append(node.get(keyword))
+        for keyword in ("anyOf", "oneOf", "allOf", "prefixItems"):
+            branches = node.get(keyword)
+            if isinstance(branches, list | tuple):
+                stack.extend(branches)
+
+
+def _argument_keys(arguments: Any) -> Iterable[str]:
+    """Mapping keys anywhere inside call arguments."""
+    stack: list[Any] = [arguments]
+    visited = 0
+    while stack:
+        node = stack.pop()
+        visited += 1
+        if visited > _MAX_NODES:
+            raise ValueError("arguments are too large to check")
+        if isinstance(node, Mapping):
+            for key, item in node.items():
+                yield str(key)
+                stack.append(item)
+        elif isinstance(node, list | tuple):
+            stack.extend(node)
+
+
 def schema_order_arguments(input_schema: Any) -> tuple[str, ...]:
-    """Order-ticket property names declared at the top of an input schema."""
-    if not isinstance(input_schema, Mapping):
-        return ()
-    properties = input_schema.get("properties")
-    if not isinstance(properties, Mapping):
-        return ()
-    return order_argument_names(str(key) for key in properties)
+    """Order-ticket property names an input schema declares, at any depth.
+
+    A ticket wrapped in an object (`{"order": {"side": ...}}`) is still a
+    ticket. A schema too large to check is reported as one.
+    """
+    try:
+        return order_argument_names(_schema_property_names(input_schema))
+    except ValueError:
+        return ("<too large to check>",)
 
 
 def is_trading_shaped(name: str, input_schema: Any = None) -> bool:
@@ -140,7 +201,12 @@ def is_trading_shaped(name: str, input_schema: Any = None) -> bool:
 
 def refuses_call(name: str, arguments: Mapping[str, Any]) -> bool:
     """The transport's check: refuse a trading-shaped name or argument key."""
-    return bool(trading_name_reasons(name) or order_argument_names(str(k) for k in arguments))
+    if trading_name_reasons(name):
+        return True
+    try:
+        return bool(order_argument_names(_argument_keys(arguments)))
+    except ValueError:
+        return True
 
 
 __all__ = [

@@ -73,6 +73,10 @@ def test_every_order_tool_is_trading_shaped_and_denied() -> None:
         "initiate_ach_deposit",
         "liquidate_position",
         "review_order",
+        "close_position",
+        "buy_crypto",
+        "sell_all_shares",
+        "roll_option",
     ],
 )
 def test_trading_names_are_refused(name: str) -> None:
@@ -87,7 +91,9 @@ def test_order_history_reads_are_not_refused_by_name(name: str) -> None:
     assert trading_name_reasons(name) == ()
 
 
-@pytest.mark.parametrize("name", ["get_short_interest", "get_buy_sell_ratings"])
+@pytest.mark.parametrize(
+    "name", ["get_short_interest", "get_buy_sell_ratings", "get_market_close", "list_closed_lots"]
+)
 def test_plausible_reads_are_not_refused_forever(name: str) -> None:
     """The floor cannot be overridden, so a false positive is permanent."""
     assert not refuses_call(name, {"symbol": "AAPL"})
@@ -97,6 +103,27 @@ def test_plausible_reads_are_not_refused_forever(name: str) -> None:
 def test_order_ticket_arguments_are_refused_on_any_name(key: str) -> None:
     assert refuses_call("get_equity_quotes", {"symbols": ["AAPL"], key: "x"})
     assert not refuses_call("get_equity_quotes", {"symbols": ["AAPL"]})
+
+
+def test_nested_order_ticket_arguments_are_refused() -> None:
+    assert refuses_call("get_equity_quotes", {"request": {"order": [{"side": "buy"}]}})
+    assert not refuses_call("get_equity_quotes", {"filter": {"symbols": ["AAPL"]}})
+    deep: dict[str, Any] = {"side": "buy"}
+    for _ in range(200):
+        deep = {"next": [deep]}
+    assert refuses_call("get_equity_quotes", deep)
+    loop: dict[str, Any] = {}
+    loop["self"] = loop
+    assert refuses_call("get_equity_quotes", loop)
+
+
+def test_a_nested_order_ticket_schema_is_trading_shaped() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"request": {"type": "array", "items": {"properties": {"quantity": {}}}}},
+    }
+    assert is_trading_shaped("synthetic_quote", schema)
+    assert not is_trading_shaped("synthetic_quote", {"properties": {"symbol": {}}})
 
 
 def test_name_tokens_split_every_spelling() -> None:

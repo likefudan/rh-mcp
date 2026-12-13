@@ -34,6 +34,10 @@ jobs:
   apply:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # The bot App key belongs in this environment, which only `main` may use,
+    # so a workflow pushed on another branch cannot read it. Until the secret
+    # is moved there the repository-level one still resolves.
+    environment: manifest-automation
     permissions:
       contents: read
       id-token: write  # proves to the review site which workflow is asking

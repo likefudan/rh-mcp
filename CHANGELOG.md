@@ -28,6 +28,21 @@ that carries them.
 
 ## [Unreleased]
 
+### Security
+
+- Trading floor (`rh_mcp.trading_floor`): order-ticket argument names are now
+  refused at any depth of the call arguments and of a declared input schema,
+  not only at the top level, and a name that acts on a position without a
+  `get_`/`list_` prefix (`buy`, `sell`, `close`, `roll`, `convert`, `redeem`)
+  is refused like an order name.
+- Review site: one passkey approval starts one research run (a run GitHub
+  accepted is not dispatched again) and its result is written once; request
+  bodies are limited in bytes while they are read; a GitHub OIDC token must
+  also carry this repository's and owner's numeric ids.
+- The jobs that mint the PR bot token run in the `manifest-automation`
+  environment, so its key can be kept where only `main` reads it.
+  `.github/CODEOWNERS` names the owner for workflows, scripts and the site.
+
 ### Added
 
 - Web review site (`review-site/`, Cloudflare Worker for `trading.llmat.dev`):

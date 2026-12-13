@@ -845,10 +845,7 @@ ALLOWED_WRITE_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[st
         frozenset({"currency_pair_ids", "index_ids", "list_id", "symbols"}),
         frozenset({"list_id"}),
     ),
-    "create_scan": (
-        frozenset({"columns", "filters", "preset", "scan_id", "title"}),
-        frozenset(),
-    ),
+    "create_scan": (frozenset({"columns", "filters", "preset", "scan_id", "title"}), frozenset()),
     "create_watchlist": (
         frozenset({"display_description", "display_name", "icon_emoji"}),
         frozenset({"display_name"}),
@@ -867,10 +864,7 @@ ALLOWED_WRITE_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[st
         frozenset({"columns", "scan_id", "sorting_column", "sorting_direction"}),
         frozenset({"scan_id"}),
     ),
-    "update_scan_filters": (
-        frozenset({"filters", "scan_id"}),
-        frozenset({"filters", "scan_id"}),
-    ),
+    "update_scan_filters": (frozenset({"filters", "scan_id"}), frozenset({"filters", "scan_id"})),
     "update_watchlist": (
         frozenset({"display_description", "display_name", "icon_emoji", "list_id"}),
         frozenset({"list_id"}),
@@ -901,7 +895,10 @@ ALLOWED_WRITE_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[st
 # below is what keeps that true rather than a description of today.
 ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str]]]] = {
     "get_accounts": (frozenset(), frozenset()),
-    "get_earnings_calendar": (frozenset({"days", "filter", "start_date"}), frozenset()),
+    "get_earnings_calendar": (
+        frozenset({"days", "end_date", "filter", "start_date", "symbols"}),
+        frozenset(),
+    ),
     "get_earnings_results": (frozenset({"symbol"}), frozenset({"symbol"})),
     "get_equity_fundamentals": (frozenset({"bounds", "symbols"}), frozenset({"symbols"})),
     "get_equity_historicals": (
@@ -912,18 +909,21 @@ ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str
         frozenset(
             {
                 "account_number",
+                "agent_initiated",
                 "created_at_gte",
                 "cursor",
                 "order_id",
                 "placed_agent",
                 "state",
+                "state_group",
                 "symbol",
+                "updated_at_gte",
             }
         ),
         frozenset({"account_number"}),
     ),
     "get_equity_positions": (
-        frozenset({"account_number", "cursor"}),
+        frozenset({"account_number", "cursor", "nonzero"}),
         frozenset({"account_number"}),
     ),
     "get_equity_price_book": (frozenset({"symbols"}), frozenset({"symbols"})),
@@ -949,10 +949,11 @@ ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str
                 "slow_period",
                 "start_time",
                 "symbol",
+                "symbols",
                 "type",
             }
         ),
-        frozenset({"interval", "start_time", "symbol", "type"}),
+        frozenset({"interval", "start_time", "type"}),
     ),
     "get_equity_tradability": (
         frozenset({"account_number", "symbols"}),
@@ -963,7 +964,7 @@ ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str
         frozenset({"end_time", "instrument_ids", "interval", "start_time"}),
         frozenset({"instrument_ids", "interval", "start_time"}),
     ),
-    "get_index_quotes": (frozenset({"instrument_ids"}), frozenset({"instrument_ids"})),
+    "get_index_quotes": (frozenset({"instrument_ids", "symbols"}), frozenset()),
     "get_indexes": (frozenset({"symbols"}), frozenset()),
     "get_limited_margin_upgrade_info": (
         frozenset({"account_number"}),
@@ -990,21 +991,21 @@ ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str
         ),
         frozenset(),
     ),
-    "get_option_level_upgrade_info": (
-        frozenset({"account_number"}),
-        frozenset({"account_number"}),
-    ),
+    "get_option_level_upgrade_info": (frozenset({"account_number"}), frozenset({"account_number"})),
     "get_option_orders": (
         frozenset(
             {
                 "account_number",
+                "agent_initiated",
                 "chain_ids",
                 "created_at_gte",
                 "cursor",
                 "order_id",
                 "placed_agent",
                 "state",
+                "state_group",
                 "underlying_type",
+                "updated_at_gte",
             }
         ),
         frozenset({"account_number"}),
@@ -1029,7 +1030,7 @@ ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str
     "get_option_quotes": (frozenset({"instrument_ids"}), frozenset({"instrument_ids"})),
     "get_option_watchlist": (frozenset(), frozenset()),
     "get_pnl_trade_history": (
-        frozenset({"account_number", "cursor", "span", "symbol"}),
+        frozenset({"account_number", "asset_classes", "cursor", "span", "symbol"}),
         frozenset({"account_number"}),
     ),
     "get_popular_watchlists": (frozenset(), frozenset()),
@@ -1143,7 +1144,7 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "follow_watchlist": "sha256:30ad2f3359cb9e533b44de9c625c0bd1f62dd147d9bbfaa9c634130a8aa921d5",
     "get_accounts": "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e",
     "get_earnings_calendar": (
-        "sha256:2a8fe1f94f540d018c4bb5f34025e96b0d3010ec8ba1f5d70c7878eb31c39291"
+        "sha256:082efb2e70ba655fa054c29cb1ac3179e8165ab27661802aeb40ae691f707571"
     ),
     "get_earnings_results": (
         "sha256:aa4867fca1aa569b7332e68b20ba3e260626018f3c4ffbc0390a78fb8bba6c22"
@@ -1154,9 +1155,9 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "get_equity_historicals": (
         "sha256:a437c4b4a0c6ebf9b65cc42196f9b6ad828e6875b4e6373e2edf8342c10b4e1f"
     ),
-    "get_equity_orders": "sha256:89f18a20f56dd8a8bb0ab18b2cdcbe6166cd450cebaf2b8c7aa9dee2945d6051",
+    "get_equity_orders": "sha256:e9e9a5a207fa5f26a3febf3e87b4435cd397bc50946cba601c6d04d2d7936f89",
     "get_equity_positions": (
-        "sha256:c0754f6e7bb8213bb4d71e90b148936003692cc1d3293ac13c179c2f15aa1aea"
+        "sha256:cf90fa243131dcf52f135ee3f80582cc0f226c37f6c3461c96fe66373d68e8a3"
     ),
     "get_equity_price_book": (
         "sha256:18cdf4f81ef58701083bc35fbba3bbd52e587a4e900682b2d6f399deaaf288e1"
@@ -1166,7 +1167,7 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
         "sha256:f3cb0c2ef745adf8566a89a5ec46cedeaa2ab697c112b81310060c60a2d7e822"
     ),
     "get_equity_technical_indicators": (
-        "sha256:b118c95edc1baa439f1ab4e33b1217605fefdca2f9fbb7613b7f946aacd6f44a"
+        "sha256:94b76e65a9f086fa4bc883c2efb60523f20846549e51c4dd8b3c825c080f917d"
     ),
     "get_equity_tradability": (
         "sha256:63f162da8a9bf9bcd3844bd8d07e7eac61cfdda183bdef89e416381d5d4f0e17"
@@ -1175,7 +1176,7 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "get_index_historicals": (
         "sha256:bfd6da2b0254c491adecbcbdee476e3a2dcae1c7b59dfd542e6ff5e33699f9dc"
     ),
-    "get_index_quotes": "sha256:d3fd203cec9d3ba7143980b3d538ffd0182d4651ac4917ee4ea478c3cab48c51",
+    "get_index_quotes": "sha256:2ee5271a4301c3d22b45b8d2f1188fa7a8b8c57522929d6dd17fa81ec17f7f76",
     "get_indexes": "sha256:7db8bad4f4a42dc57491972bbd4dbac195cfdf9600a7a260dda6a3b5699a9853",
     "get_limited_margin_upgrade_info": (
         "sha256:d76fb882227d90792be3eeb92c2253a12fb5668d3f910be26152bd03bb49bc6e"
@@ -1190,7 +1191,7 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "get_option_level_upgrade_info": (
         "sha256:d76fb882227d90792be3eeb92c2253a12fb5668d3f910be26152bd03bb49bc6e"
     ),
-    "get_option_orders": "sha256:0536c553f8e916c5447b403d42b176607b822aef3068e917c13c4d00d88ff70f",
+    "get_option_orders": "sha256:f884fe271a3c18e452b4a7a533167269384b8035763e08d5f64bf3bbcfa38a2d",
     "get_option_positions": (
         "sha256:80783319e1302b4a187a2f6853d1f928369e738f990b61f43bbc35a80aa07185"
     ),
@@ -1199,7 +1200,7 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
         "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e"
     ),
     "get_pnl_trade_history": (
-        "sha256:6ac3d0781fd41fd3c45980aaa4aec78ae0d00e9569959f04a520c5153e37fdfb"
+        "sha256:82cea5f50bb0c13bdb893e6e856af0f09ac3835e97a3270525f28233dd1d658a"
     ),
     "get_popular_watchlists": (
         "sha256:cd1a463c46d6264134447db17a8c3c7abe5b9a2488c6d759fea66da1f96b133e"
@@ -1254,7 +1255,7 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "follow_watchlist": "sha256:6e55919c182456b8fca2beeb9b4efc45471eee42ff4acfadd31d8ff46944494f",
     "get_accounts": "sha256:d79995cf6282c34981ec1eaec6c63f01139daa1a494eda6caafc3432378b3702",
     "get_earnings_calendar": (
-        "sha256:6ae25fa57f66a31638211b4705640a1412acb09f8b4eb0e72c6ea8d59f4fe9cb"
+        "sha256:5af5325a7803dce10398aa238e7b68b514afd93002bd18086c7bd0b7cdf8b298"
     ),
     "get_earnings_results": (
         "sha256:effa5ff89010f39383dfc2f67d40798a19fae5a5884413fa489717fc779f5322"
@@ -1263,21 +1264,21 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
         "sha256:0b2cf9cfe32a7870d3962f07fa46ef7f2058fb2914aa18d576fa19eef08f839d"
     ),
     "get_equity_historicals": (
-        "sha256:4d8238e28cbac721020ea31f25c672bf769de549142a8a7523e345d3f56fc354"
+        "sha256:dca3a6c44f85dbfe7cde57614a583e1af9c250a73ac1a97dbaf7f5f4d536d511"
     ),
-    "get_equity_orders": "sha256:c8a1617e0142fa0ee8d10b3811a60c6d444af244e8a6b0cdf220c3e248fe73ae",
+    "get_equity_orders": "sha256:1e17a758ea3e48ee21f5c499153ea29f10a7357568923c56db630fe3c27e3083",
     "get_equity_positions": (
         "sha256:d95c023466f337562953dbe702e1a43b213308706048b95870935dcb70ca5cc6"
     ),
     "get_equity_price_book": (
         "sha256:1ef9ce23404830f251541f9c7bc363a74772e1cbf4cc5a71a93ba1d4ac4e6892"
     ),
-    "get_equity_quotes": "sha256:a9d8fd384be90738cbdaa493192a6de89edba617745fb2b7b66f14da8f2650f4",
+    "get_equity_quotes": "sha256:689f0c0f41d4b3567abbff43b9d11441f91a171005b6c806ccc11ae82c35006b",
     "get_equity_tax_lots": (
         "sha256:b075c4a6c50025ceccc0141c55617191d95813fc04e6f324df0e032419bb1af8"
     ),
     "get_equity_technical_indicators": (
-        "sha256:b8b96d1f5911a0c07c6eb9c58ce200713e077c775fea7042936d0ce74432b282"
+        "sha256:253843b3c5e3ae2d41476c62931265b87f1c7b8a6fafda1053b2a732b732af74"
     ),
     "get_equity_tradability": (
         "sha256:e5320be977c5cee2e8cae31a0584c0cf6a128c626ce4489e7b865d7de885eaa6"
@@ -1286,8 +1287,8 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "get_index_historicals": (
         "sha256:21b61545a10942a1b94ad0a7afa8e61cb02429f37f74843869e6dbdbe02c2289"
     ),
-    "get_index_quotes": "sha256:cdcca767cf83aadb9886376525342363ddf1d6ce16720a9079e6a3bef488f8b5",
-    "get_indexes": "sha256:8bdea3b49c37ff829d29f9ca58be035d351b6c17097c31b7f7927c1eabdfc986",
+    "get_index_quotes": "sha256:d895bdf5b9458185499c6e9100dfe4ff3e0a36b3df920b0ee8e2e1fe4f3325e5",
+    "get_indexes": "sha256:21eb2ffdd84fa6f1e15d64b4958fedcee8af01155d1a09d28618a69cf842e223",
     "get_limited_margin_upgrade_info": (
         "sha256:654b9c942dac2a1aa23852c7d18523aac4d15a7587256d262b3d4a44b12e463e"
     ),
@@ -1301,13 +1302,13 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "get_option_level_upgrade_info": (
         "sha256:481304ddd9b8fec5cdf69a81097d16c6d54f9f2cb38af4e8d3af93c78e246ef4"
     ),
-    "get_option_orders": "sha256:5d826b47cdd441b6c3492d8c0cca2245ef2920cf10842c9c93e6b5812620fa89",
+    "get_option_orders": "sha256:f61f98b98488b953ed1d1b50695c5edf35b04456531dcad7202e421bf95c2bf5",
     "get_option_positions": (
         "sha256:19789f7e387c76c3b216e68512d46674bdc465ca70a501cc182cd3b1b1ba6288"
     ),
     "get_option_quotes": "sha256:fbe49702a181d36232fd8c064763f7192c4fb13afb52adcca64e2fc4ca570f78",
     "get_option_watchlist": (
-        "sha256:ee00641f34681c37420b44dc235dc8e040da5e28d79d8011589a654167640dec"
+        "sha256:a24a59112474d46d56a2761abd20c76af7078454aaa759264eafbad085a9659b"
     ),
     "get_pnl_trade_history": (
         "sha256:d7a53b01b84a8fcfb647013b8f5040f0fbd4c280b89fb2ae3973a07eb8ce69d4"
@@ -1322,7 +1323,7 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     ),
     "get_scans": "sha256:db1e34e194c0ada2542ce615ae50b2dacb007bcab37a61f1a9a7122783f5dd3c",
     "get_watchlist_items": (
-        "sha256:66a508840fd60fbdd8eac27434af6b63a3e61ee3ee54e54d34c080b67d8b8912"
+        "sha256:068e9c2e8a67741d56764b0de2897a35643155c229fce56e1ac6f531d722bda2"
     ),
     "get_watchlists": "sha256:ee844180bbb999ab014c07e0a9a1a4ffb1f9610ef83f7a0d2164c96d10c55353",
     "remove_from_watchlist": (
@@ -1349,6 +1350,41 @@ ALLOWED_OUTPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
 # decision instead. Maintained by `scripts/reseal_pins.py`, never by hand.
 WEB_REVIEWED_DISPOSITIONS: Final[dict[str, str]] = {}
 
+# The 28 tools that first appeared in the 2026.12.13 observation, every one
+# denied in the passkey-signed web review af74fcef44d07562.
+WEB_REVIEW_2026_12_13_DENIED: Final[frozenset[str]] = frozenset(
+    {
+        "add_legend_drawing",
+        "add_legend_indicator",
+        "cancel_advanced_order",
+        "create_legend_custom_indicator",
+        "decline_trade_approval",
+        "delete_legend_drawing",
+        "get_advanced_orders",
+        "get_bank_accounts",
+        "get_banking_transactions",
+        "get_credit_card_account",
+        "get_credit_transactions",
+        "get_legend_chart_values",
+        "get_legend_charts",
+        "get_legend_custom_indicators",
+        "get_legend_drawings",
+        "get_legend_indicator_catalog",
+        "get_legend_indicators",
+        "get_legend_layouts",
+        "get_legend_script_reference",
+        "get_trade_approval_setting",
+        "get_trade_approvals",
+        "place_advanced_order",
+        "remove_legend_indicator",
+        "review_advanced_order",
+        "set_legend_chart_settings",
+        "update_legend_custom_indicator",
+        "update_legend_drawing",
+        "update_legend_indicator",
+    }
+)
+
 
 def _web_decided(disposition: str) -> set[str]:
     """Tools a passkey-signed web review moved to `disposition`."""
@@ -1367,7 +1403,7 @@ class TestTheShippedManifest:
     # Pin the digest. Any edit to the manifest moves it, which is the point:
     # a permission change must show up as a deliberate diff in this constant,
     # not as a quiet edit to a 450 KB JSON file. Consumers pin this same value.
-    SHIPPED_DIGEST = "sha256:b73100b38148174065064f6eced9040833900162de344a6d0eaa4c3bbbfff68d"
+    SHIPPED_DIGEST = "sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4"
 
     # Robinhood's own description of the first of these is "Place a real equity
     # order with real money". If a change ever flips one of these to allowed,
@@ -1608,8 +1644,8 @@ class TestTheShippedManifest:
         # rather than weakening the tool-shaped-name sweep.
         provider_result_fields = {"exercise_cost"}
         assert mentioned - offered - declared_fields - provider_result_fields == {
-            "get_advanced_orders",
             "get_crypto_tax_lots",
+            "get_legend_indicator_values",
             "get_quotes",
             "place_order",
         }
@@ -2053,7 +2089,7 @@ class TestTheShippedManifest:
     def test_the_allowed_set_is_the_size_the_reviewer_approved(self) -> None:
         """A bare count, so an entry appearing or vanishing cannot pass quietly."""
         manifest = load_active_manifest()
-        assert len(manifest.entries) == 76
+        assert len(manifest.entries) == 104
         assert len(manifest.read_capabilities) == 46
 
         # The denied count was implied by the other two and asserted by
@@ -2062,7 +2098,7 @@ class TestTheShippedManifest:
         # whether the 54th entry is denied or was never added. DESIGN §12.4 and
         # CI's deselection comment both cite the allowed/denied split as a property
         # held here, so it is held here.
-        assert sum(1 for e in manifest.entries if not e.read_allowed) == 30
+        assert sum(1 for e in manifest.entries if not e.read_allowed) == 58
 
         # The denied set is exact: the prior trading/simulation and SEC tools,
         # plus all fourteen newly observed crypto/alert tools. Drift recovery
@@ -2095,6 +2131,10 @@ class TestTheShippedManifest:
             "get_scanner_datapoints",
             "preview_scan",
         }
+        # The 2026.12.13 web review (af74fcef44d07562): all 28 new tools denied,
+        # among them advanced (OCO) orders, trade-approval decisions, banking
+        # and credit-card reads, and Legend chart writes.
+        newly_denied |= set(WEB_REVIEW_2026_12_13_DENIED)
         baseline = set(self.TRADING_TOOLS + self.SIMULATION_TOOLS) | denied_sec | newly_denied
         opened = {n for n, d in WEB_REVIEWED_DISPOSITIONS.items() if d == "allowed"}
         closed = {n for n, d in WEB_REVIEWED_DISPOSITIONS.items() if d == "denied"}
@@ -2135,17 +2175,17 @@ class TestTheShippedManifest:
         assert entry.output_schema is not None
         assert entry.output_schema["type"] == "object"
 
-    def test_provider_annotations_match_the_measured_50_26_split(self) -> None:
+    def test_provider_annotations_match_the_measured_65_39_split(self) -> None:
         """Pin annotation evidence without treating it as permission authority."""
         entries = load_active_manifest().entries
         annotated = [entry for entry in entries if entry.annotations]
         unannotated = [entry for entry in entries if not entry.annotations]
 
-        assert len(annotated) == 50
-        assert len(unannotated) == 26
+        assert len(annotated) == 65
+        assert len(unannotated) == 39
         assert all(entry.annotations == {"readOnlyHint": True} for entry in annotated)
         assert sum(entry.read_allowed and not entry.mutates for entry in annotated) == 35
-        assert sum(not entry.read_allowed and not entry.mutates for entry in annotated) == 15
+        assert sum(not entry.read_allowed and not entry.mutates for entry in annotated) == 30
 
     @pytest.mark.parametrize(
         "capability",
@@ -3091,7 +3131,7 @@ class TestTheWriteGateAgainstTheShippedManifest:
         """
         gateway, recorder, manifest = self._gateway(allow_mutations=True)
         denied = [entry for entry in manifest.entries if not entry.read_allowed and entry.mutates]
-        assert len(denied) == 14
+        assert len(denied) == 27
 
         outcomes: list[tuple[str | None, ErrorCode | None]] = []
         for entry in denied:

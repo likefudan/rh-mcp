@@ -119,10 +119,10 @@ and must not be forwarded into a model or user-facing context.
 
 <!-- manifest-automation:current-start -->
 The current source declares package version `v0.5.0` and carries
-manifest `2026.09.30`. Its full-manifest digest is:
+manifest `2026.12.13`. Its full-manifest digest is:
 
 ```
-sha256:b73100b38148174065064f6eced9040833900162de344a6d0eaa4c3bbbfff68d
+sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4
 ```
 
 The version and digest belong to this source tree. A GitHub release exists only

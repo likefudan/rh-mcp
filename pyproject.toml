@@ -1,9 +1,9 @@
 [project]
 name = "rh-mcp"
 # 0.5.0 adds the trading floor, an enforcement-path change, which DESIGN.md
-# §12.5 puts in a minor release. The public API and the 2026.09.30 manifest
-# are unchanged; consumers also pin the separately reviewed full-manifest
-# digest. See CHANGELOG.md.
+# §12.5 puts in a minor release. It also carries the reviewed 2026.12.13
+# manifest; consumers pin the separately reviewed full-manifest digest too.
+# See CHANGELOG.md.
 version = "0.5.0"
 description = "A default-deny Python Read Gateway for Robinhood's official MCP server"
 readme = "README.md"

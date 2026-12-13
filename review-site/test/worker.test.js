@@ -320,3 +320,10 @@ test("a passkey-signed research check dispatches ainvest and takes its result ba
   assert.equal(list.runs[0].result.summary.total_cost_usd, "0.12");
   assert.equal((await handle(req(`/api/research/runs/${RQ}/dispatch`, { method: "POST", headers: h }), env, deps)).status, 409, "a finished run is not re-dispatched");
 });
+
+test("the page script runs the shared helpers without a bundler's __name helper", async () => {
+  // Wrangler bundles with esbuild keepNames; a named inner function in a
+  // shared helper then reaches the page as __name(...), which must resolve.
+  const { APP_JS } = await import("../src/ui.js");
+  assert.ok(APP_JS.startsWith("var __name = (fn) => fn;"));
+});

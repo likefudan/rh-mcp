@@ -10,7 +10,7 @@ export const INDEX_HTML = `<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>rh-mcp 网关控制台</title>
+<title>AI Trading Desk</title>
 <style>
   :root {
     color-scheme: light dark;
@@ -104,7 +104,7 @@ export const INDEX_HTML = `<!doctype html>
 </head>
 <body>
 <div class="shell">
-  <aside class="side"><div class="brand">rh-mcp 网关控制台<small>trading.llmat.dev</small></div><nav class="nav" id="nav"></nav></aside>
+  <aside class="side"><div class="brand">AI Trading Desk<small>rh-mcp 网关 · ainvest</small></div><nav class="nav" id="nav"></nav></aside>
   <main id="app"><p class="muted">加载中…</p></main>
 </div>
 <div id="tray"></div>
@@ -690,16 +690,72 @@ const RESEARCH_MODES = [
 ];
 const RUN_STATE = { approved: "已签名", dispatched: "运行中", finished: "已完成" };
 
+const REPORT_SHOWN = ["symbol", "as_of", "thesis", "evidence", "quality_flags", "market", "research_id", "schema_version"];
+
+function textList(title, items) {
+  const list = Array.isArray(items) ? items.filter((x) => x != null && String(x).trim()) : [];
+  if (!list.length) return null;
+  return el("div", { style: "margin-top:8px" }, el("strong", {}, title), el("ul", {}, list.map((x) => el("li", {}, String(x)))));
+}
+
+function keyValues(title, obj) {
+  if (!obj || typeof obj !== "object") return null;
+  const rows = Object.entries(obj).filter(([, v]) => v == null || typeof v !== "object");
+  if (!rows.length) return null;
+  return el("div", { style: "margin-top:8px" }, el("strong", {}, title),
+    el("table", {}, el("tbody", {}, rows.map(([k, v]) => el("tr", {}, el("td", { class: "muted" }, k), el("td", {}, v == null ? "—" : String(v)))))));
+}
+
+function rawJson(title, value) {
+  return el("details", { style: "margin-top:8px" }, el("summary", {}, title),
+    el("pre", { style: "white-space:pre-wrap;font-size:12px" }, JSON.stringify(value, null, 2)));
+}
+
+// A case's research report: the ResearchPacket the model produced, if any.
+function renderReport(c) {
+  const r = c.report && typeof c.report === "object" ? c.report : null;
+  const parts = [];
+  if (c.reason) parts.push(el("div", { class: "callout info" }, "原因：" + String(c.reason)));
+  if (!r) return parts.length ? el("div", {}, parts) : null;
+  parts.push(el("div", {}, el("strong", {}, String(r.symbol || "")), " ",
+    el("span", { class: "muted" }, r.as_of ? "截至 " + String(r.as_of) : "")));
+  const t = r.thesis || {};
+  parts.push(textList("看多理由", t.bull_case), textList("看空理由", t.bear_case), textList("风险", t.risks));
+  const evidence = Array.isArray(r.evidence) ? r.evidence : [];
+  if (evidence.length) {
+    parts.push(el("div", { style: "margin-top:8px" }, el("strong", {}, "引用证据（" + evidence.length + "）"),
+      el("table", {}, el("tbody", {}, evidence.map((e) => el("tr", {},
+        el("td", {}, el("div", { class: "name" }, String(e.evidence_id || "")), el("div", { class: "muted" }, String(e.kind || ""))),
+        el("td", {}, String(e.summary || ""),
+          e.locator ? el("div", { class: "muted", style: "font-size:12px" },
+            typeof e.locator === "object" ? JSON.stringify(e.locator) : String(e.locator)) : null)))))));
+  }
+  const flags = Array.isArray(r.quality_flags)
+    ? r.quality_flags.map((f) => (f && typeof f === "object" ? JSON.stringify(f) : String(f))) : [];
+  parts.push(textList("质量提示", flags));
+  parts.push(keyValues("行情", r.market));
+  const extra = Object.fromEntries(Object.entries(r).filter(([k]) => !REPORT_SHOWN.includes(k)));
+  if (Object.keys(extra).length) parts.push(rawJson("其他字段", extra));
+  parts.push(rawJson("完整报告 JSON", r));
+  return el("div", {}, parts);
+}
+
 function researchCases(summary) {
   const cases = Array.isArray(summary && summary.cases) ? summary.cases : [];
   if (!cases.length) return null;
   return el("table", { style: "margin-top:8px" },
     el("thead", {}, el("tr", {}, el("th", {}, "用例"), el("th", {}, "结果"), el("th", {}, "错误码"), el("th", {}, "费用 (USD)"))),
-    el("tbody", {}, cases.map((c) => el("tr", {},
-      el("td", {}, el("div", { class: "name" }, String(c.case_id || "—"))),
-      el("td", {}, c.passed === true ? "✓ 通过" : c.passed === false ? "✗ 未通过" : String(c.status || "—")),
-      el("td", {}, String(c.error_code || "")),
-      el("td", {}, c.cost_usd != null ? String(c.cost_usd) : "—")))));
+    el("tbody", {}, cases.map((c) => {
+      const report = renderReport(c);
+      return [
+        el("tr", {},
+          el("td", {}, el("div", { class: "name" }, String(c.case_id || "—"))),
+          el("td", {}, c.passed === true ? "✓ 通过" : c.passed === false ? "✗ 未通过" : String(c.status || "—")),
+          el("td", {}, String(c.error_code || "")),
+          el("td", {}, c.cost_usd != null ? String(c.cost_usd) : "—")),
+        report ? el("tr", {}, el("td", { colspan: "4" }, el("details", {}, el("summary", {}, "查看研究报告"), report))) : null,
+      ];
+    })));
 }
 
 function researchRunCard(run, onRetry) {
@@ -816,7 +872,7 @@ export const REGISTER_JS = `${b64urlEncode.toString()}
 export async function registerPasskey(config) {
   const credential = await navigator.credentials.create({
     publicKey: {
-      rp: { id: config.rp_id, name: "rh-mcp review" },
+      rp: { id: config.rp_id, name: "AI Trading Desk" },
       user: { id: crypto.getRandomValues(new Uint8Array(16)), name: config.reviewer, displayName: config.reviewer },
       challenge: crypto.getRandomValues(new Uint8Array(32)),
       pubKeyCredParams: [{ type: "public-key", alg: -7 }],

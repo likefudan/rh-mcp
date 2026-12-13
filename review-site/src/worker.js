@@ -32,7 +32,8 @@ import {
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
 const MAX_APPROVAL = 256 * 1024;
-const MAX_RESEARCH_RESULT = 64 * 1024;
+// Room for every case report (ResearchPacket JSON); stored privately in R2, behind Access.
+const MAX_RESEARCH_RESULT = 1024 * 1024;
 
 const SECURITY_HEADERS = {
   "Content-Security-Policy":
@@ -356,7 +357,7 @@ async function handleResearchResult(request, env, id) {
   try {
     result = validateResearchResult(await readJson(request, MAX_RESEARCH_RESULT));
   } catch (error) {
-    return fail(400, error.message === "too large" ? "result is larger than 64 KB" : error.message);
+    return fail(400, error.message === "too large" ? "result is larger than 1 MB" : error.message);
   }
   await putJson(env, `research/${id}/result.json`, result);
   const { dispatch_error: _previous, ...rest } = status;

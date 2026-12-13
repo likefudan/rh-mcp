@@ -118,7 +118,12 @@ const shared = [canonicalJson, b64urlEncode, b64urlDecode, sha256, challengeFor,
   .map((fn) => fn.toString())
   .join("\n\n");
 
-export const APP_JS = `${shared}
+// Wrangler bundles with esbuild keepNames, which rewrites named inner
+// functions of the shared helpers as __name(fn, "name"). Their source text is
+// copied into the page, so the page needs the helper too.
+export const APP_JS = `var __name = (fn) => fn;
+
+${shared}
 
 const app = document.getElementById("app");
 const navEl = document.getElementById("nav");

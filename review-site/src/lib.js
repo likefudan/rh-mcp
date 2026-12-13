@@ -395,7 +395,6 @@ export function recommendReview(bundle) {
   const ainvestUses = ["get_accounts", "get_portfolio", "get_equity_positions", "get_equity_orders",
     "get_equity_quotes", "get_equity_price_book", "get_equity_historicals",
     "get_equity_fundamentals", "get_equity_tradability", "get_financials", "search"];
-  const tokens = (name) => String(name).toLowerCase().split("_").filter(Boolean);
   const added = {};
   for (const tool of bundle.added || []) {
     let zh;
@@ -403,7 +402,7 @@ export function recommendReview(bundle) {
     if (tool.category === "trading") {
       zh = "下单、取消或处理交易审批：按规则只能拒绝";
       en = "Order-shaped: it places, cancels or decides on trades. rh-mcp never exposes trading. Denied.";
-    } else if (tokens(tool.name).some((t) => sensitive.includes(t))) {
+    } else if (String(tool.name).toLowerCase().split("_").some((t) => sensitive.includes(t))) {
       zh = "银行或信用卡数据，很敏感，ainvest 用不到";
       en = "Reads banking or credit-card data: sensitive, and no consumer needs it. Default-deny.";
     } else if (tool.category !== "read") {

@@ -22,6 +22,9 @@ def _run_trigger(
     run_state: str = "completed:success",
     transient_views: int = 0,
     correlate: bool = True,
+    observed: str = "state=no_drift\nsurface_short=0123456789abcdef\nobservation_branch=\n",
+    observe_exit: int = 0,
+    leftover_refs: str = "",
 ) -> subprocess.CompletedProcess[str]:
     fake_bin = tmp_path / "bin"
     fake_bin.mkdir()
@@ -40,6 +43,21 @@ fi
 """,
     )
     correlation_flag = "1" if correlate else "0"
+    _write_executable(fake_bin / "uuidgen", "echo 0F8FAD5B-D9CB-469F-A165-70867728950E\n")
+    # Stands in for the locked environment running `observe-locally`: it writes
+    # what the real command would have observed into the fields file.
+    _write_executable(
+        fake_bin / "uv",
+        f"""printf 'uv %s\\n' "$*" >>"{calls}"
+fields=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--fields-file" ]; then fields="$2"; fi
+  shift
+done
+printf '%b' '{observed}' >"$fields"
+exit {observe_exit}
+""",
+    )
     _write_executable(
         fake_bin / "gh",
         f"""printf '%s\\n' "$*" >>"{calls}"
@@ -56,6 +74,12 @@ if [ "$1 $2" = "run list" ]; then
         esac
       fi ;;
     *) exit 2 ;;
+  esac
+  exit 0
+fi
+if [ "$1" = "api" ]; then
+  case "$*" in
+    *matching-refs*) printf '%b' '{leftover_refs}' ;;
   esac
   exit 0
 fi
@@ -123,6 +147,86 @@ def test_failed_run_is_retried_and_mac_stays_awake_until_success(tmp_path: Path)
     log = _log(tmp_path)
     assert "holding wake assertion until completion" in log
     assert "run 222 completed successfully" in log
+
+
+DISPATCH_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+
+
+def test_discovery_runs_from_this_checkout_and_only_its_result_is_dispatched(
+    tmp_path: Path,
+) -> None:
+    result = _run_trigger(tmp_path, attempts=0)
+
+    assert result.returncode == 0
+    calls = _calls(tmp_path)
+    assert f"uv run --frozen --project {ROOT} python {ROOT}/scripts/manifest_automation.py" in calls
+    assert f"observe-locally --repo likefudan/rh-mcp --dispatch-id {DISPATCH_ID}" in calls
+    assert calls.index("uv run") < calls.index("workflow run")
+    assert f"-f dispatch_id={DISPATCH_ID} -f state=no_drift" in calls
+    assert "-X DELETE" not in calls, "no hand-off branch exists when nothing drifted"
+
+
+def test_a_sealed_observation_branch_is_dispatched_and_deleted_after_the_run(
+    tmp_path: Path,
+) -> None:
+    branch = f"observation/{DISPATCH_ID}"
+    result = _run_trigger(
+        tmp_path,
+        observed=f"state=refresh\\nsurface_short=0123456789abcdef\\nobservation_branch={branch}\\n",
+    )
+
+    assert result.returncode == 0
+    calls = _calls(tmp_path)
+    assert (
+        f"-f state=refresh -f surface_short=0123456789abcdef -f observation_branch={branch}"
+        in calls
+    )
+    delete = f"api -X DELETE repos/likefudan/rh-mcp/git/refs/heads/{branch}"
+    assert calls.index("run view 222") < calls.index(delete)
+
+
+def test_the_hand_off_branch_outlives_a_run_whose_end_was_not_seen(tmp_path: Path) -> None:
+    branch = f"observation/{DISPATCH_ID}"
+    result = _run_trigger(
+        tmp_path,
+        correlate=False,
+        observed=f"state=refresh\\nsurface_short=0123456789abcdef\\nobservation_branch={branch}\\n",
+    )
+
+    assert result.returncode == 1
+    assert "-X DELETE" not in _calls(tmp_path)
+
+
+def test_leftover_hand_off_branches_are_removed_before_a_new_observation(
+    tmp_path: Path,
+) -> None:
+    result = _run_trigger(
+        tmp_path, leftover_refs="refs/heads/observation/old-one\\nrefs/heads/main\\n"
+    )
+
+    assert result.returncode == 0
+    calls = _calls(tmp_path)
+    assert "api -X DELETE repos/likefudan/rh-mcp/git/refs/heads/observation/old-one" in calls
+    assert "refs/heads/main" not in calls
+
+
+def test_a_failed_local_observation_is_still_recorded_as_an_attempt(tmp_path: Path) -> None:
+    result = _run_trigger(
+        tmp_path, observed="state=probe_failed\\n", observe_exit=1, run_state="completed:failure"
+    )
+
+    assert result.returncode == 1
+    assert "-f state=probe_failed" in _calls(tmp_path)
+    assert "local observation failed; recording the attempt" in _log(tmp_path)
+
+
+def test_an_unreadable_result_is_never_dispatched_as_a_state_of_its_own(tmp_path: Path) -> None:
+    result = _run_trigger(
+        tmp_path, observed="state=refresh; rm -rf /\\n", run_state="completed:failure"
+    )
+
+    assert result.returncode == 1
+    assert "-f state=probe_failed" in _calls(tmp_path)
 
 
 def test_unsuccessful_watched_run_allows_a_later_hourly_retry(tmp_path: Path) -> None:

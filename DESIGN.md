@@ -536,6 +536,65 @@ manifest does not reach a write while it is false. It refuses with the same
 used to map the write surface; `capabilities()` reports `mutates` openly for
 callers that need to know.
 
+### 6.3 Automation around the manifest, and who is actually trusted
+
+Sections 6.1 and 6.1.1 describe the manual procedure. What runs day to day is
+automation built on it, and the earlier text of this document did not mention
+it. This section states what exists, so the security claims elsewhere can be
+read against the real system rather than the manual one.
+
+**What runs.**
+
+- *Discovery* happens on the one Mac whose Keychain holds the credential,
+  started hourly by a LaunchAgent from the owner's own checkout
+  (`contrib/local_refresh_trigger.sh`, `manifest_automation.py
+  observe-locally`). The Mac is not a GitHub Actions runner. It sends GitHub
+  only an encrypted candidate and a summary without tool names.
+- *An unchanged tool set* becomes a bot pull request that carries every
+  decision forward (§6.1.1). It needs the owner's approval on GitHub, then
+  merges, is tagged by a separate release App, built and attested.
+- *A changed tool set, or a widened allowed tool,* becomes a blocked Draft PR
+  and a classified review on the review site (`review-site/`, a Cloudflare
+  Worker). The owner decides per tool in the browser and signs the decisions
+  with a passkey. A workflow verifies that signature against
+  `.github/reviewer-passkeys.json`, applies the same rules as
+  `scripts/tool_review.py`, and opens the manifest PR.
+- *A permission change to an already-reviewed tool* (open a denied read,
+  close an allowed one) is signed the same way. Since 2026-12-12, by the
+  owner's decision, such a signed change is approved by the workflow, merged
+  and released without a further click on GitHub.
+- Independently of the manifest, `rh_mcp.trading_floor` refuses order-shaped
+  tool names and order-ticket argument names in the session and when a
+  manifest is loaded. A manifest that allowed a trading tool would not load.
+  No path above can open a trading-shaped tool; it is refused in the page, in
+  the Worker, in the workflow and in the loader.
+
+**Who is trusted.** The honest order is:
+
+1. **Write access to this repository is the root of trust.** Whoever can
+   merge to `main` can change the manifest, the workflows, the list of
+   reviewer passkeys and the trading floor itself, and a release follows.
+   Repository administrators can bypass the pull-request rule, and GitHub
+   Actions is allowed to approve pull requests so that the signed web path
+   can finish. The passkey does not protect against a compromised GitHub
+   account or token with write access. Nothing in this design does.
+2. **The passkey protects against the review site.** A compromised Worker,
+   storage bucket or Cloudflare account can withhold, replay or misdescribe a
+   review, but cannot produce a signed decision, because the signature is
+   checked again in GitHub Actions against keys committed in this
+   repository.
+3. **The Mac's checkout is trusted with the credential.** Whatever is in that
+   checkout runs beside a token that can trade. It changes only when the
+   owner pulls.
+4. **An observation is not authenticated.** Anyone with write access can
+   submit a made-up candidate. It can only become a PR the owner approves or
+   a review the owner signs; no decision is ever read from a candidate.
+
+**What this means for §12.4.** That section says a disposition change needs a
+new external review. The signed web path changes dispositions and releases
+them with no external review. Both statements are in force today and they
+disagree; §13 lists it as open rather than pretending one of them away.
+
 ## 7. Public interfaces
 
 ### 7.1 Library
@@ -1238,7 +1297,7 @@ historical entries while refreshing the manifest. A consumer pinning the
 digest the artifact refuses readiness against.
 
 <!-- manifest-automation:current-start -->
-The current source declares package `0.4.4` and carries manifest `2026.09.30` / `b73100b3…`. This statement is about source identity; publication is established only by a completed tag workflow and GitHub release.
+The current source declares package `0.5.0` and carries manifest `2026.09.30` / `b73100b3…`. This statement is about source identity; publication is established only by a completed tag workflow and GitHub release.
 <!-- manifest-automation:current-end -->
 That does not fix anything above and is
 not meant to read as though it did: both changelog entries still print
@@ -1483,6 +1542,16 @@ stale "what remains" list is exactly the kind of claim §12.1 says four review
 rounds walked past.
 
 What remains outside §12 is §14's consumer contract integration.
+
+**Open since the automation of §6.3 was added (2026-12):**
+
+- §12.4 requires an external review for any disposition change, and the
+  passkey-signed permission path releases one without it. The owner has to
+  decide whether signed changes to non-trading tools are exempt, and §12.4
+  then has to say so.
+- The repository's protections all rest on one GitHub account with
+  administrator rights (§6.3). Separating day-to-day automation from that
+  account, and removing the administrator bypass, is not done.
 
 ## 14. Build order
 

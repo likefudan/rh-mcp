@@ -28,8 +28,38 @@ that carries them.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-13
+
+A minor release because it changes the enforcement path (DESIGN.md §12.5): the
+trading floor is new code between a caller and the provider. The public API,
+the error contract and the manifest are unchanged. The manifest is still
+`2026.09.30`, with full-manifest digest
+`sha256:b73100b38148174065064f6eced9040833900162de344a6d0eaa4c3bbbfff68d`, so a
+consumer changes the package pin and keeps its digest pin.
+
+**This release has not had an independent external review.** §12.4 asks for
+one when enforcement-path code changes. The externally reviewed artifacts are
+still only those recorded in §12 and `security-review/`; a consumer that needs
+a reviewed artifact should not treat this one as covered.
+
 ### Security
 
+- The Mac that holds the Robinhood credential is no longer a self-hosted
+  Actions runner. A runner runs any workflow that names its label, from any
+  branch, beside a credential that can trade. Discovery is now run by the
+  LaunchAgent from the owner's own checkout
+  (`manifest_automation.py observe-locally`); only the encrypted candidate and
+  a safe summary reach GitHub, on a short-lived `observation/<id>` branch, and
+  every job of `manifest-refresh.yml` is GitHub-hosted. The review site
+  accepts GitHub OIDC tokens from GitHub-hosted runners only, and the
+  classified review is uploaded by the hosted job, not by the Mac.
+- `auto-release.yml` runs on the push a merge makes on `main` instead of on
+  the pull request's `closed` event, and its tagging job uses the
+  `manifest-automation` environment, so the Release App key can also be kept
+  where only `main` reads it.
+- DESIGN.md §6.3 describes the automation that exists and states the trust
+  order plainly: repository write access is the root of trust; the passkey
+  defends against the review site, not against GitHub.
 - Trading floor (`rh_mcp.trading_floor`): order-ticket argument names are now
   refused at any depth of the call arguments and of a declared input schema,
   not only at the top level, and a name that acts on a position without a
@@ -52,8 +82,7 @@ that carries them.
   passkey is registered, so nothing is accepted yet), re-applies every
   `tool_review.py` rule, and the `manifest-review-apply` workflow opens a PR
   that still needs the owner's GitHub approval.
-- The probe Mac uploads the classified review when `RH_MCP_REVIEW_SITE_URL` is
-  set, using a token kept on the Mac, not in GitHub.
+- The classified review is uploaded to the site by the refresh workflow.
 
 ### Added
 
@@ -1085,7 +1114,8 @@ description changed. No disposition moved.
   than during, unlike the HTTP path.
 
 <!-- manifest-automation:release-links-start -->
-[Unreleased]: https://github.com/likefudan/rh-mcp/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/likefudan/rh-mcp/compare/v0.4.4...HEAD
+[0.5.0]: https://github.com/likefudan/rh-mcp/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/likefudan/rh-mcp/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/likefudan/rh-mcp/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/likefudan/rh-mcp/compare/v0.4.1...v0.4.2

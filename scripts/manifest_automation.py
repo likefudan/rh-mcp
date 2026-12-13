@@ -2,13 +2,16 @@
 
 This file deliberately has two halves that run on different machines/jobs:
 
-* ``probe`` runs on the credential-bearing Mac.  It can enumerate the provider
-  surface, but it has no GitHub write credential and never invokes a tool.
-* ``prepare-refresh`` runs on a GitHub-hosted runner.  It consumes an uploaded
+* ``observe-locally`` (which wraps ``probe``) runs on the credential-bearing
+  Mac, started by the LaunchAgent from the owner's own checkout. It enumerates
+  the provider surface, never invokes a tool, and hands GitHub only an
+  encrypted bundle and a non-sensitive summary, on a short-lived branch.
+* ``prepare-refresh`` runs on a GitHub-hosted runner.  It consumes that
   candidate and can edit a checkout, but it never has the Robinhood credential.
 
-The boundary is structural rather than conventional: the probe only writes a
-short-lived bundle and a non-sensitive summary.  It contains no GitHub client.
+The Mac is not a GitHub Actions runner: no workflow, on any branch, can
+schedule code onto the machine that holds the credential. What runs there is
+the checkout the owner last pulled by hand.
 The prepare half reuses ``refresh_manifest.py``, so it cannot invent or change
 ``capability``, ``disposition``, ``mutates`` or ``rationale`` decisions.
 """
@@ -468,17 +471,17 @@ def upload_review(
     token_path: Path = DEFAULT_UPLOAD_TOKEN,
     *,
     opener: Any = None,
+    candidate_path: Path | None = None,
 ) -> str:
-    """Send the private review to the web review site, over HTTPS only.
+    """Send the classified review to the web review site, over HTTPS only.
 
-    Inside GitHub Actions the job proves itself with a short-lived OIDC token
-    minted for the site (the site accepts it only from manifest-refresh.yml on
-    main, on a self-hosted runner), so nothing has to be copied to this Mac.
-    Outside Actions, or as a fallback, a token file on this Mac (0600) is used;
-    either way the credential-bearing job still receives no repository secret.
-    It can only *add* a pending review; it cannot approve, read approvals, or
-    reach GitHub. The candidate travels with the bundle because the approval
-    workflow needs it after the one-day encrypted Actions artifact has expired.
+    Runs in the GitHub-hosted half of manifest-refresh.yml, on the candidate
+    it has just decrypted (``candidate_path``). The job proves itself with a
+    short-lived OIDC token minted for the site, which accepts it only from
+    that workflow on main, on a GitHub-hosted runner. Outside Actions a token
+    file (0600) is used instead. The upload can only *add* a pending review;
+    it cannot approve or read approvals. The candidate travels with the bundle
+    because the approval workflow needs it after the observation is gone.
     """
     import urllib.request
 
@@ -496,7 +499,8 @@ def upload_review(
         if token_path.stat().st_mode & 0o077:
             raise AutomationError(f"{token_path} must be readable by its owner only (chmod 600)")
         token = token_path.read_text(encoding="utf-8").strip()
-    candidate_path = review_dir / surface_short / "candidate.json"
+    if candidate_path is None:
+        candidate_path = review_dir / surface_short / "candidate.json"
     candidate = _load_candidate(candidate_path)
     from tool_review import diff_surface as _diff
 
@@ -566,6 +570,198 @@ def probe(
     first.unlink()
     seal_candidate(stable, output_dir / "candidate.cms", certificate)
     return summary
+
+
+# --- the Mac's side of a refresh, without a GitHub Actions runner ------------
+
+MANIFEST_REPO_PATH = "src/rh_mcp/manifests/read-manifest.json"
+OBSERVATION_BRANCH_PREFIX = "observation/"
+_DISPATCH_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+_REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+MAX_MANIFEST_BYTES = 16 * 1024 * 1024
+
+GhRunner = Callable[[Sequence[str], bytes | None], bytes]
+
+
+def _run_gh(arguments: Sequence[str], stdin: bytes | None = None) -> bytes:
+    """Run the owner's authenticated `gh`; report failure by exit code only."""
+    try:
+        completed = subprocess.run(
+            ("gh", *arguments), input=stdin, capture_output=True, check=False, timeout=120
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AutomationError(f"gh could not be run ({type(exc).__name__})") from None
+    if completed.returncode != 0:
+        raise AutomationError(f"gh {arguments[0]} failed with exit {completed.returncode}")
+    return completed.stdout
+
+
+def fetch_main_manifest(repository: str, destination: Path, gh: GhRunner = _run_gh) -> Path:
+    """Write the reviewed manifest as it is on `main` right now.
+
+    The checkout this runs from is only as new as the owner's last pull, and a
+    probe against its manifest would report every refresh since then as drift.
+    The manifest is data: it is loaded and digest-checked like any other, and
+    nothing in it is executed.
+    """
+    raw = gh(
+        (
+            "api",
+            "-H",
+            "Accept: application/vnd.github.raw+json",
+            f"repos/{repository}/contents/{MANIFEST_REPO_PATH}?ref=main",
+        ),
+        None,
+    )
+    if len(raw) > MAX_MANIFEST_BYTES:
+        raise AutomationError("the manifest on main is implausibly large")
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise AutomationError("the manifest on main is not UTF-8") from None
+    _private_write(destination, text)
+    load_manifest_file(destination)
+    return destination
+
+
+def _gh_json(gh: GhRunner, endpoint: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+    raw = gh(
+        ("api", "-X", "POST", endpoint, "--input", "-"),
+        json.dumps(payload).encode("utf-8"),
+    )
+    try:
+        answer = json.loads(raw)
+    except ValueError:
+        raise AutomationError("GitHub answered with something that is not JSON") from None
+    if not isinstance(answer, dict) or not isinstance(answer.get("sha"), str):
+        raise AutomationError("GitHub did not return the object it was asked to create")
+    return answer
+
+
+def publish_observation(
+    output_dir: Path, repository: str, dispatch_id: str, gh: GhRunner = _run_gh
+) -> str:
+    """Put the sealed bundle on a short-lived branch and return its name.
+
+    Only ciphertext and the safe summary go up, as one parentless commit, so
+    the branch shares no history with `main` and starts no workflow. The
+    trigger deletes it when the dispatched run has finished.
+    """
+    import base64
+
+    sealed = output_dir / "candidate.cms"
+    summary = output_dir / "summary.json"
+    if (output_dir / "candidate.json").exists() or not sealed.is_file() or not summary.is_file():
+        raise AutomationError("the observation is not sealed; nothing was published")
+    base = f"repos/{repository}/git"
+    blobs = {
+        "candidate.cms": _gh_json(
+            gh,
+            f"{base}/blobs",
+            {"encoding": "base64", "content": base64.b64encode(sealed.read_bytes()).decode()},
+        )["sha"],
+        "summary.json": _gh_json(
+            gh,
+            f"{base}/blobs",
+            {"encoding": "utf-8", "content": summary.read_text(encoding="utf-8")},
+        )["sha"],
+    }
+    tree = _gh_json(
+        gh,
+        f"{base}/trees",
+        {
+            "tree": [
+                {"path": name, "mode": "100644", "type": "blob", "sha": sha}
+                for name, sha in sorted(blobs.items())
+            ]
+        },
+    )["sha"]
+    commit = _gh_json(
+        gh,
+        f"{base}/commits",
+        {"message": f"Encrypted manifest observation {dispatch_id}", "tree": tree, "parents": []},
+    )["sha"]
+    branch = OBSERVATION_BRANCH_PREFIX + dispatch_id
+    gh(
+        ("api", "-X", "POST", f"{base}/refs", "--input", "-"),
+        json.dumps({"ref": f"refs/heads/{branch}", "sha": commit}).encode("utf-8"),
+    )
+    return branch
+
+
+def _write_dispatch_fields(path: Path, fields: Mapping[str, str]) -> None:
+    _private_write(path, "".join(f"{key}={value}\n" for key, value in fields.items()))
+
+
+def observe_locally(
+    *,
+    repository: str,
+    dispatch_id: str,
+    work_dir: Path,
+    fields_path: Path,
+    settle_seconds: float,
+    certificate: Path,
+    executable: Path,
+    review_dir: Path | None = DEFAULT_REVIEW_DIR,
+    gh: GhRunner = _run_gh,
+) -> str:
+    """One discovery on this Mac; write what the trigger passes to the workflow.
+
+    `fields_path` always ends up holding a `state`. A failure writes
+    `probe_failed`, so the trigger can still record the attempt on GitHub and
+    the daily attempt limit keeps counting.
+    """
+    if not _REPOSITORY.fullmatch(repository):
+        raise AutomationError("repository must look like owner/name")
+    if not _DISPATCH_ID.fullmatch(dispatch_id):
+        raise AutomationError("dispatch id must be a lowercase UUID")
+    fields = {"state": "probe_failed", "surface_short": "", "observation_branch": ""}
+    _write_dispatch_fields(fields_path, fields)
+    manifest_path = fetch_main_manifest(repository, work_dir / "main-manifest.json", gh)
+    preflight_credential((str(executable), "auth-status"), load_manifest_file(manifest_path).digest)
+    output_dir = work_dir / "observation"
+    summary = probe(
+        manifest_path=manifest_path,
+        output_dir=output_dir,
+        settle_seconds=settle_seconds,
+        command=(str(executable), "admin", "discover"),
+        certificate=certificate,
+        review_dir=review_dir,
+    )
+    fields["surface_short"] = _surface_short(summary)
+    if summary.state != "no_drift":
+        fields["observation_branch"] = publish_observation(output_dir, repository, dispatch_id, gh)
+    fields["state"] = summary.state
+    _write_dispatch_fields(fields_path, fields)
+    return summary.state
+
+
+def check_received_observation(
+    directory: Path, state: str, surface_short: str, github_output: Path | None = None
+) -> None:
+    """The hosted job's check that the branch holds what the dispatch claimed."""
+    if state not in {"refresh", "review_required"}:
+        raise AutomationError("only a refresh or a review carries an observation")
+    names = sorted(path.name for path in directory.iterdir() if path.name != ".git")
+    if names != ["candidate.cms", "summary.json"]:
+        raise AutomationError("the observation branch holds unexpected files")
+    for name in names:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise AutomationError(f"{name} is not a regular file")
+    try:
+        summary = json.loads((directory / "summary.json").read_text(encoding="utf-8"))
+        digest = str(summary["provider_surface_digest"])
+        claimed = summary["state"]
+    except (OSError, ValueError, KeyError, TypeError):
+        raise AutomationError("the observation summary is unreadable") from None
+    if claimed != state or not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+        raise AutomationError("the observation summary does not match the dispatch")
+    if digest.split(":", 1)[1][:16] != surface_short:
+        raise AutomationError("the observation is for a different provider surface")
+    if github_output is not None:
+        with github_output.open("a", encoding="utf-8") as stream:
+            stream.write(f"state={state}\nsurface_short={surface_short}\n")
 
 
 def _read_version(pyproject: Path) -> str:
@@ -995,6 +1191,26 @@ def main(argv: list[str] | None = None) -> int:
     upload.add_argument("--surface-short", required=True)
     upload.add_argument("--site-url", required=True)
     upload.add_argument("--token-file", type=Path, default=DEFAULT_UPLOAD_TOKEN)
+    upload.add_argument("--candidate", type=Path, help="decrypted candidate to upload")
+
+    local = sub.add_parser("observe-locally")
+    local.add_argument("--repo", required=True)
+    local.add_argument("--dispatch-id", required=True)
+    local.add_argument("--work-dir", type=Path, required=True)
+    local.add_argument("--fields-file", type=Path, required=True)
+    local.add_argument("--settle-seconds", type=float, default=60.0)
+    local.add_argument("--review-dir", type=Path, default=DEFAULT_REVIEW_DIR)
+    local.add_argument(
+        "--certificate",
+        type=Path,
+        default=REPO_ROOT / ".github/manifest-observation-cert.pem",
+    )
+
+    received = sub.add_parser("check-observation")
+    received.add_argument("--directory", type=Path, required=True)
+    received.add_argument("--state", required=True)
+    received.add_argument("--surface-short", required=True)
+    received.add_argument("--github-output", type=Path)
 
     marker = sub.add_parser("write-review-marker")
     marker.add_argument("--summary", type=Path, required=True)
@@ -1037,8 +1253,26 @@ def main(argv: list[str] | None = None) -> int:
                 args.manifest,
                 args.site_url,
                 args.token_file,
+                candidate_path=args.candidate,
             )
             print(f"review uploaded: {link}")
+        elif args.command == "observe-locally":
+            state = observe_locally(
+                repository=args.repo,
+                dispatch_id=args.dispatch_id,
+                work_dir=args.work_dir,
+                fields_path=args.fields_file,
+                settle_seconds=args.settle_seconds,
+                certificate=args.certificate,
+                executable=Path(sys.executable).with_name("rh-mcp"),
+                review_dir=args.review_dir,
+            )
+            print(f"local observation: {state}")
+        elif args.command == "check-observation":
+            check_received_observation(
+                args.directory, args.state, args.surface_short, args.github_output
+            )
+            print(f"observation accepted: {args.state} {args.surface_short}")
         elif args.command == "prepare-refresh":
             version = prepare_refresh(args.candidate, args.repo_root, args.report)
             print(f"prepared same-set refresh for v{version}")

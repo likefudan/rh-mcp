@@ -2,30 +2,40 @@ name: Robinhood manifest refresh
 run-name: Robinhood manifest refresh ${{ inputs.dispatch_id || github.run_id }}
 
 on:
-  # Dispatch only. There is deliberately no `schedule:` here.
+  # Dispatch only, and only by `contrib/local_refresh_trigger.sh`.
   #
-  # The `discover` job runs on the self-hosted Mac that holds the credential,
-  # and GitHub's scheduler knows nothing about whether that machine is awake.
-  # A cron at 10:17 UTC is 03:17 Pacific, when a laptop on battery is in deep
-  # idle: on 2026-08-24 the job sat queued for 31 minutes, was claimed during a
-  # DarkWake, and was abandoned by GitHub's 20-minute timeout while the runner
-  # was still working on it — a failure that says nothing about the manifest.
-  # Seven of the eleven scheduled runs before that failed the same way or worse.
+  # No job here runs on the Mac. Discovery needs the Robinhood credential, so
+  # it happens on the Mac itself, outside GitHub Actions: an hourly, wake-aware
+  # LaunchAgent runs the owner's own checkout, encrypts the candidate, pushes
+  # the ciphertext to a short-lived `observation/<id>` branch and dispatches
+  # this workflow with what it found. A self-hosted runner used to do that
+  # step; it was removed because a runner executes any workflow that names its
+  # label, from any branch, next to a credential that can trade.
   #
-  # `contrib/local_refresh_trigger.sh`, run hourly by a LaunchAgent on that same
-  # Mac, dispatches this instead. It skips after an active/successful daily run,
-  # retries failures at most three times, and holds a wake assertion until the
-  # exact workflow run completes. "Run it when the machine is on" is therefore
-  # a property of the trigger rather than a bet about 3am.
+  # Every attempt is dispatched, including "no drift" and a failed local
+  # observation, so the run history stays the record the trigger reads: one
+  # successful or active run suppresses the rest of the UTC day, and failures
+  # are retried at most three times.
   workflow_dispatch:
     inputs:
       dispatch_id:
         description: Unique correlation id supplied by the local trigger
         required: false
         type: string
+      state:
+        description: no_drift, refresh, review_required or probe_failed
+        required: false
+        type: string
+      surface_short:
+        description: First 16 hex characters of the observed provider surface digest
+        required: false
+        type: string
+      observation_branch:
+        description: Branch holding candidate.cms and summary.json
+        required: false
+        type: string
 
 permissions:
-  actions: read
   contents: read
 
 concurrency:
@@ -33,66 +43,79 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # This is the only job that can see the Robinhood Keychain credential.  It
-  # receives no App private key and no repository write permission.  Never add
-  # pull_request or pull_request_target to this workflow: a fork must not be
-  # able to schedule code on the credential-bearing machine.
-  discover:
-    runs-on: [self-hosted, macOS, ARM64, rh-mcp-probe]
-    timeout-minutes: 20
-    # id-token lets this job prove to the review site that it is this
-    # workflow on main on a self-hosted runner. It is not a secret and grants
-    # nothing on GitHub.
+  # Receives what the Mac observed. It holds no secret and no write
+  # permission; it only checks the hand-off and passes it on as an artifact.
+  # Never add pull_request or pull_request_target to this workflow.
+  receive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
-      actions: read
       contents: read
-      id-token: write
     outputs:
-      state: ${{ steps.probe.outputs.state }}
-      surface_short: ${{ steps.probe.outputs.surface_short }}
-      added_count: ${{ steps.probe.outputs.added_count }}
-      removed_count: ${{ steps.probe.outputs.removed_count }}
-      moved_count: ${{ steps.probe.outputs.moved_count }}
+      state: ${{ steps.check.outputs.state || steps.accept.outputs.state }}
+      surface_short: ${{ steps.check.outputs.surface_short }}
     steps:
+      - name: Record the Mac's result
+        id: accept
+        env:
+          DISPATCH_ID: ${{ inputs.dispatch_id }}
+          STATE: ${{ inputs.state }}
+          SURFACE_SHORT: ${{ inputs.surface_short }}
+          OBSERVATION_BRANCH: ${{ inputs.observation_branch }}
+        run: |
+          [[ "$DISPATCH_ID" =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || {
+            echo "This workflow is started by the Mac's refresh trigger, not by hand."
+            exit 1
+          }
+          case "$STATE" in
+            no_drift)
+              echo "The Mac observed no drift."
+              echo "state=no_drift" >> "$GITHUB_OUTPUT"
+              ;;
+            refresh | review_required)
+              [[ "$SURFACE_SHORT" =~ ^[0-9a-f]{16}$ ]] || { echo "bad surface id"; exit 1; }
+              [[ "$OBSERVATION_BRANCH" == "observation/$DISPATCH_ID" ]] || {
+                echo "the observation branch does not belong to this dispatch"
+                exit 1
+              }
+              ;;
+            probe_failed)
+              echo "The observation on the Mac failed; details are in ~/Library/Logs/rh-mcp there."
+              exit 1
+              ;;
+            *)
+              echo "unknown state"
+              exit 1
+              ;;
+          esac
+
       - uses: actions/checkout@v7
+        if: inputs.state == 'refresh' || inputs.state == 'review_required'
         with:
           persist-credentials: false
 
-      - name: Use the frozen environment
-        run: uv sync --frozen
+      - uses: actions/checkout@v7
+        if: inputs.state == 'refresh' || inputs.state == 'review_required'
+        with:
+          ref: ${{ inputs.observation_branch }}
+          path: observation
+          persist-credentials: false
 
-      # Before any provider call. An unreadable credential store reaches the
-      # probe as a cancelled handshake with the CLI's *retryable provider* exit
-      # code, so the probe retries it three times and reports it as a discovery
-      # failure. This asks the one command that touches only the credential
-      # store, and reports what it actually is.
-      - name: Prove the credential store is readable
-        run: uv run python scripts/manifest_automation.py preflight-credential
-
-      - name: Observe twice without invoking a tool
-        id: probe
-        run: >-
-          uv run python scripts/manifest_automation.py probe
-          --output-dir "$RUNNER_TEMP/manifest-observation"
-          --settle-seconds 60
-          --github-output "$GITHUB_OUTPUT"
-
-      # The web review site. The job proves itself with a GitHub OIDC token,
-      # so it still receives no repository secret. A failed upload does not
-      # stop the Draft PR: the private review on disk remains.
-      - name: Send the classified review to the web review site
-        if: steps.probe.outputs.state == 'review_required'
-        continue-on-error: true
+      - name: Check the hand-off is exactly a sealed candidate and its summary
+        id: check
+        if: inputs.state == 'refresh' || inputs.state == 'review_required'
         env:
-          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
-          SURFACE_SHORT: ${{ steps.probe.outputs.surface_short }}
-        run: >-
-          uv run python scripts/manifest_automation.py upload-review
-          --surface-short "$SURFACE_SHORT"
-          --site-url "$SITE_URL"
+          STATE: ${{ inputs.state }}
+          SURFACE_SHORT: ${{ inputs.surface_short }}
+        run: |
+          python3 scripts/manifest_automation.py check-observation \
+            --directory observation --state "$STATE" --surface-short "$SURFACE_SHORT" \
+            --github-output "$GITHUB_OUTPUT"
+          mkdir "$RUNNER_TEMP/manifest-observation"
+          cp observation/candidate.cms observation/summary.json "$RUNNER_TEMP/manifest-observation/"
 
       - name: Upload a one-day encrypted observation bundle
-        if: steps.probe.outputs.state != 'no_drift'
+        if: inputs.state == 'refresh' || inputs.state == 'review_required'
         uses: actions/upload-artifact@v7
         with:
           name: manifest-observation-${{ github.run_id }}
@@ -101,8 +124,8 @@ jobs:
           if-no-files-found: error
 
   prepare_refresh_pr:
-    if: needs.discover.outputs.state == 'refresh'
-    needs: discover
+    if: needs.receive.outputs.state == 'refresh'
+    needs: receive
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # The bot App key belongs in this environment, which only `main` may use,
@@ -169,7 +192,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          SURFACE_SHORT: ${{ needs.discover.outputs.surface_short }}
+          SURFACE_SHORT: ${{ needs.receive.outputs.surface_short }}
         run: |
           branch="automation/manifest-$SURFACE_SHORT"
           if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
@@ -191,14 +214,19 @@ jobs:
           gh pr merge "$pr_url" --auto --squash
 
   open_tool_set_review:
-    if: needs.discover.outputs.state == 'review_required'
-    needs: discover
+    if: needs.receive.outputs.state == 'review_required'
+    needs: receive
     runs-on: ubuntu-latest
     timeout-minutes: 15
     # The bot App key belongs in this environment, which only `main` may use,
     # so a workflow pushed on another branch cannot read it. Until the secret
     # is moved there the repository-level one still resolves.
     environment: manifest-automation
+    # id-token lets this job prove to the review site that it is this workflow
+    # on main. It is not a secret and grants nothing on GitHub.
+    permissions:
+      contents: read
+      id-token: write
     steps:
       - name: Mint a repository-scoped bot token
         id: app
@@ -217,9 +245,47 @@ jobs:
           name: manifest-observation-${{ github.run_id }}
           path: ${{ runner.temp }}/manifest-observation
 
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+
+      - run: uv sync --frozen
+
+      # The classified review for trading.llmat.dev is built here, from the
+      # candidate this job decrypts, so the Mac needs no credential for the
+      # site. The plaintext never leaves the runner's temp directory, and
+      # nothing below prints a tool name. A failed upload does not stop the
+      # Draft PR.
+      - name: Send the classified review to the web review site
+        continue-on-error: true
+        env:
+          OBSERVATION_DECRYPT_KEY: ${{ secrets.RH_MCP_OBSERVATION_DECRYPT_KEY }}
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
+          SURFACE_SHORT: ${{ needs.receive.outputs.surface_short }}
+        run: |
+          test -n "$OBSERVATION_DECRYPT_KEY" || {
+            echo "RH_MCP_OBSERVATION_DECRYPT_KEY is unset"
+            exit 1
+          }
+          private="$RUNNER_TEMP/review-private"
+          mkdir -m 700 "$private"
+          printf '%s\n' "$OBSERVATION_DECRYPT_KEY" > "$private/observation-key.pem"
+          chmod 600 "$private/observation-key.pem"
+          openssl cms -decrypt -binary -inform DER \
+            -in "$RUNNER_TEMP/manifest-observation/candidate.cms" \
+            -recip .github/manifest-observation-cert.pem \
+            -inkey "$private/observation-key.pem" \
+            -out "$private/candidate.json"
+          rm "$private/observation-key.pem"
+          uv run python scripts/manifest_automation.py upload-review \
+            --candidate "$private/candidate.json" \
+            --surface-short "$SURFACE_SHORT" \
+            --site-url "$SITE_URL"
+          rm -rf "$private"
+
       - name: Write a public marker without unreviewed provider names
         env:
-          SURFACE_SHORT: ${{ needs.discover.outputs.surface_short }}
+          SURFACE_SHORT: ${{ needs.receive.outputs.surface_short }}
         run: >-
           python scripts/manifest_automation.py write-review-marker
           --summary "$RUNNER_TEMP/manifest-observation/summary.json"
@@ -230,7 +296,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
-          SURFACE_SHORT: ${{ needs.discover.outputs.surface_short }}
+          SURFACE_SHORT: ${{ needs.receive.outputs.surface_short }}
         run: |
           branch="automation/tool-set-review-$SURFACE_SHORT"
           if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then

@@ -217,7 +217,7 @@ export const GITHUB_REPOSITORY_IDS = {
   "likefudan/ainvest": "1310896837",
 };
 
-export async function verifyGithubOidc(token, { audience, repository, workflow, selfHosted = false, fetchCerts }) {
+export async function verifyGithubOidc(token, { audience, repository, workflow, fetchCerts }) {
   if (!token) throw new Error("no GitHub token");
   const [h, p, s] = token.split(".");
   if (!h || !p || !s) throw new Error("malformed GitHub token");
@@ -245,7 +245,9 @@ export async function verifyGithubOidc(token, { audience, repository, workflow, 
   if (payload.event_name !== "workflow_dispatch") throw new Error("GitHub token is not from a dispatched run");
   const expected = `${repository}/.github/workflows/${workflow}@refs/heads/main`;
   if (payload.job_workflow_ref !== expected) throw new Error("GitHub token is from another workflow");
-  if (selfHosted && payload.runner_environment !== "self-hosted") throw new Error("GitHub token is not from the probe Mac");
+  // No workflow that talks to this site runs on a self-hosted runner, and the
+  // repositories are meant to have none.
+  if (payload.runner_environment !== "github-hosted") throw new Error("GitHub token is not from a GitHub-hosted runner");
   return payload;
 }
 

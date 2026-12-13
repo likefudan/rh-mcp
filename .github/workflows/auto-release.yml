@@ -1,8 +1,13 @@
 name: Tag an approved manifest refresh
 
+# Runs on the push that a merge makes on `main`, not on the pull request's
+# `closed` event. Both fire for a merge, but only this one runs as
+# `refs/heads/main`, and that is what lets the tag-writing App key live in an
+# environment that only `main` may use. A workflow file pushed on any other
+# branch can no longer read it.
 on:
-  pull_request:
-    types: [closed]
+  push:
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,17 +18,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Most pushes to main are not a manifest refresh. This job holds no secret
+  # and only answers whether this one is.
+  find:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pr: ${{ steps.find.outputs.pr }}
+    steps:
+      - name: Find the merged automation pull request behind this commit
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.sha }}
+        run: |
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" --jq '
+            [.[] | select(.merged_at != null
+                          and .merge_commit_sha == env.HEAD_SHA
+                          and .base.ref == "main"
+                          and .draft == false
+                          and .head.repo.full_name == env.GITHUB_REPOSITORY
+                          and (.head.ref | startswith("automation/manifest-")))]
+            | if length == 1 then .[0].number else empty end')
+          if [ -z "$pr" ]; then
+            echo "This push is not a merged manifest refresh; nothing to tag."
+            exit 0
+          fi
+          echo "pr=$pr" >> "$GITHUB_OUTPUT"
+
   tag:
-    if: >-
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.draft == false &&
-      startsWith(github.event.pull_request.head.ref, 'automation/manifest-')
+    needs: find
+    if: needs.find.outputs.pr != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # The Release App key belongs in this environment, which only `main` may
+    # use. Until the secret is moved there the repository-level one still
+    # resolves.
+    environment: manifest-automation
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -31,7 +66,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           EXPECTED_BOT_LOGIN: ${{ vars.RH_MCP_BOT_LOGIN }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_NUMBER: ${{ needs.find.outputs.pr }}
         run: |
           actual=$(gh pr view "$PR_NUMBER" --json author --jq .author.login)
           decision=$(gh pr view "$PR_NUMBER" --json reviewDecision --jq .reviewDecision)
@@ -47,7 +82,7 @@ jobs:
 
       - name: Verify the release-shaped diff and patch version
         env:
-          HEAD_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          HEAD_SHA: ${{ github.sha }}
         run: |
           base_sha=$(git rev-parse "$HEAD_SHA^")
           python scripts/verify_release_pr.py "$base_sha" "$HEAD_SHA"

@@ -1,6 +1,6 @@
 # Web review site — `trading.llmat.dev`
 
-Review new or changed Robinhood tools in a browser instead of on the probe Mac,
+Review new or changed Robinhood tools in a browser instead of on the Mac,
 and manage what the gateway exposes (`#/tools`: every tool in the reviewed
 manifest on `main`, grouped as read / write-off-by-default / not exposed; read
 live from the public repository, cached 5 min, behind Access like every page).
@@ -10,14 +10,16 @@ allowed one) are staged in the page, signed once with the passkey
 (`kind: permission_change`), and applied by
 `.github/workflows/manifest-permission-apply.yml` →
 `scripts/review_approval.py apply-permissions`, which re-checks every rule
-(trading-shaped tools never open; only `disposition` changes) and opens a PR
-for the owner's approval. Like any manifest change it takes effect after
-merge and release.
+(trading-shaped tools never open; only `disposition` changes) and opens a PR.
+By the owner's decision of 2026-12-12 the workflow approves that PR itself
+once the signature verifies, and it merges and is released without a further
+click on GitHub. A changed tool set from the hourly refresh still needs the
+owner's approval on GitHub.
 Discovery stays on the Mac: the Robinhood token can trade, so it never leaves
 the Keychain. The site only ever sees tool **schemas**.
 
 ```
-probe Mac ──(GitHub OIDC, HTTPS)──▶ Worker ──▶ R2 (private)
+Mac ─(sealed observation)─▶ GitHub-hosted job ─(GitHub OIDC)─▶ Worker ─▶ R2 (private)
                                       │
 reviewer ──(Cloudflare Access + passkey)──▶ page: decide, sign with passkey
                                       │
@@ -33,9 +35,10 @@ reviewer ──(Cloudflare Access + passkey)──▶ page: decide, sign with pa
 
 | Compromised | Can | Cannot |
 |---|---|---|
+| A GitHub account or token that can merge to `main` | change the manifest, the workflows and the passkey list; this is the root of trust and the passkey does not defend it | nothing here stops it; a trading-shaped tool additionally needs a change to `rh_mcp.trading_floor`, which is ordinary code in the same repository |
 | Worker / R2 / Cloudflare account | withhold or replay a review, show a misleading page | forge or alter a signed decision (key is on your device; public key is in git), allow a trading-shaped tool, merge |
-| The probe Mac's runner | add a fake pending review | approve it |
-| A GitHub OIDC token (10 min, minted per job) | upload (only `manifest-refresh.yml` on main, self-hosted) or read an approval (only `manifest-review-apply.yml` on main) | approve |
+| Write access to the repository | dispatch `manifest-refresh.yml` with a made-up observation, which adds a fake pending review | approve it |
+| A GitHub OIDC token (10 min, minted per job) | upload (only `manifest-refresh.yml` on main) or read an approval (only `manifest-review-apply.yml` on main) | approve |
 | Dispatch token | start the apply workflow | make it accept an unsigned review |
 
 Trading-shaped tools are refused in the page, in the Worker, by
@@ -60,8 +63,8 @@ Apps and Policies (account) and Workers Routes + DNS (zone `llmat.dev`).
 
    No shared upload or CI token is needed: both GitHub jobs prove themselves
    with a GitHub Actions OIDC token whose audience is this site, and the Worker
-   accepts it only for the named workflow file on `main` (the upload also only
-   from a self-hosted runner). `UPLOAD_TOKEN` / `CI_TOKEN` remain accepted as
+   accepts it only for the named workflow file on `main`, on a GitHub-hosted
+   runner. `UPLOAD_TOKEN` / `CI_TOKEN` remain accepted as
    optional fallbacks if ever set.
 4. `npx wrangler deploy` from `review-site/`.
 5. The workflows default to `https://trading.llmat.dev`; set the repository

@@ -1,26 +1,31 @@
 #!/bin/bash
-# Dispatch the Robinhood manifest refresh from the machine that can actually
-# run it.
+# Observe the Robinhood tool surface on the machine that holds the credential,
+# and hand GitHub only the sealed result.
 #
-# The `discover` job needs the Keychain credential, so it only runs on this
-# Mac. GitHub's `schedule:` trigger cannot see whether this Mac is awake, and
-# a queued job that nobody claims becomes a timeout failure that says nothing
-# about the manifest. launchd can see it: a missed StartCalendarInterval is
-# re-run at the next wake, so this fires when the machine is genuinely up.
+# This Mac is not a GitHub Actions runner. A runner executes whatever workflow
+# asks for its label, from any branch, as the user whose Keychain holds a
+# credential that can trade; so anyone able to push a branch could run code
+# next to that credential. Instead launchd runs this script from the owner's
+# own checkout, which changes only when the owner pulls. Discovery happens
+# here, the candidate is encrypted here, and the ciphertext goes to GitHub on
+# a short-lived branch. The GitHub-hosted workflow does everything else.
+#
+# GitHub's `schedule:` trigger cannot see whether this Mac is awake. launchd
+# can: a missed StartInterval is re-run at the next wake, so this fires when
+# the machine is genuinely up.
 #
 # Idempotence is checked against GitHub, not against a local state file. A
 # state file records what this script believes it did; the API records what
-# actually ran, and those differ exactly when something went wrong — a failed
-# dispatch, a cleared cache, a run triggered by hand. The API is the one worth
-# asking.
+# actually ran, and those differ exactly when something went wrong. So every
+# attempt, including "no drift" and a failed local probe, is recorded as one
+# run of the workflow, and the run history is what the next invocation reads.
 #
 # The LaunchAgent invokes this hourly. One successful or active run suppresses
 # all later invocations that UTC day. A failed run may be retried, but never
-# more than MAX_DAILY_ATTEMPTS times. After dispatch this process keeps macOS
-# awake until the workflow finishes; otherwise the credential-bearing runner
-# can claim the job and immediately disappear into sleep.
+# more than MAX_DAILY_ATTEMPTS times. The Mac is kept awake through the local
+# observation and until the dispatched run finishes.
 #
-# Exit codes: 0 dispatched or deliberately skipped, 1 could not decide.
+# Exit codes: 0 recorded or deliberately skipped, 1 could not decide or failed.
 
 set -euo pipefail
 
@@ -34,8 +39,11 @@ RUN_WATCH_DELAY="${RH_MCP_RUN_WATCH_DELAY:-15}"
 LOG_DIR="${HOME}/Library/Logs/rh-mcp"
 LOG="${LOG_DIR}/local-refresh-trigger.log"
 
+# The checkout this script lives in is the code that runs. Nothing is fetched.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
 # launchd gives a minimal PATH; Homebrew and the user's tools are not on it.
-export PATH="${RH_MCP_TRIGGER_PATH:-/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
+export PATH="${RH_MCP_TRIGGER_PATH:-/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${HOME}/.cargo/bin:/usr/bin:/bin:/usr/sbin:/sbin}"
 
 mkdir -p "${LOG_DIR}"
 chmod 700 "${LOG_DIR}" 2>/dev/null || true
@@ -49,6 +57,10 @@ fi
 
 if ! command -v gh >/dev/null 2>&1; then
   say "gh not found on PATH; nothing dispatched"
+  exit 1
+fi
+if ! command -v uv >/dev/null 2>&1; then
+  say "uv not found on PATH; nothing observed or dispatched"
   exit 1
 fi
 
@@ -97,9 +109,9 @@ fi
 dispatch_id="$(uuidgen | tr '[:upper:]' '[:lower:]')"
 run_title="Robinhood manifest refresh ${dispatch_id}"
 
-# Establish the assertion before dispatch. If the API accepts the dispatch but
-# correlation calls fail, the job still has the full bounded discovery window
-# to start and finish without the Mac sleeping underneath it.
+# Establish the assertion first. The local observation takes a couple of
+# minutes (two discoveries, a minute apart), and the Mac must not sleep under
+# it or under the run that reads its result.
 caffeinate -dimsu -w "$$" >/dev/null 2>&1 &
 wake_pid=$!
 /bin/sleep 0.1
@@ -107,14 +119,61 @@ if ! kill -0 "${wake_pid}" 2>/dev/null; then
   say "could not establish the macOS wake assertion; refusing to dispatch"
   exit 1
 fi
-cleanup_wake() {
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rh-mcp-observation.XXXXXX")"
+observation_branch=""
+run_finished=0
+cleanup() {
+  rm -rf "${work_dir}"
+  # The ciphertext branch is only a hand-off. Once the run has finished it has
+  # been read; if the run's end was never seen, the branch is left for the run
+  # and removed by the next invocation that gets this far.
+  if [ -n "${observation_branch}" ] && [ "${run_finished}" = "1" ]; then
+    gh api -X DELETE "repos/${REPO}/git/refs/heads/${observation_branch}" >/dev/null 2>&1 \
+      || say "could not delete ${observation_branch}; a later invocation will"
+  fi
   kill "${wake_pid}" 2>/dev/null || true
   wait "${wake_pid}" 2>/dev/null || true
 }
-trap cleanup_wake EXIT
+trap cleanup EXIT
+
+# Nothing is active today (checked above), so any hand-off branch still on
+# GitHub was left behind by an invocation that could not watch its run end.
+stale="$(gh api "repos/${REPO}/git/matching-refs/heads/observation/" \
+  --jq '.[].ref' 2>/dev/null || true)"
+for ref in ${stale}; do
+  case "${ref}" in
+    refs/heads/observation/*)
+      gh api -X DELETE "repos/${REPO}/git/${ref}" >/dev/null 2>&1 \
+        || say "could not delete leftover ${ref#refs/heads/}"
+      ;;
+  esac
+done
+
+# Discovery, on this machine, from this checkout's locked environment. Its
+# detailed errors stay in the 0600 diagnostics under ~/Library/Logs/rh-mcp.
+fields="${work_dir}/fields"
+if uv run --frozen --project "${ROOT}" python "${ROOT}/scripts/manifest_automation.py" \
+  observe-locally --repo "${REPO}" --dispatch-id "${dispatch_id}" \
+  --work-dir "${work_dir}" --fields-file "${fields}" >/dev/null 2>&1; then
+  say "local observation finished"
+else
+  say "local observation failed; recording the attempt"
+fi
+
+field() { sed -n "s/^$1=//p" "${fields}" 2>/dev/null | head -n 1 || true; }
+state="$(field state)"
+surface_short="$(field surface_short)"
+observation_branch="$(field observation_branch)"
+case "${state}" in
+  no_drift | refresh | review_required | probe_failed) ;;
+  *) state="probe_failed" ;;
+esac
+say "observation state: ${state}"
 
 if ! gh workflow run "${WORKFLOW}" --repo "${REPO}" \
-  -f "dispatch_id=${dispatch_id}" >/dev/null 2>&1; then
+  -f "dispatch_id=${dispatch_id}" -f "state=${state}" \
+  -f "surface_short=${surface_short}" \
+  -f "observation_branch=${observation_branch}" >/dev/null 2>&1; then
   say "dispatch failed; nothing was started"
   exit 1
 fi
@@ -142,15 +201,17 @@ fi
 say "dispatched ${WORKFLOW} as run ${run_id}; holding wake assertion until completion"
 watch_probe=0
 while [ "${watch_probe}" -lt "${RUN_WATCH_ATTEMPTS}" ]; do
-  state="$(gh run view "${run_id}" --repo "${REPO}" \
+  run_state="$(gh run view "${run_id}" --repo "${REPO}" \
     --json status,conclusion \
     --jq '.status + ":" + (.conclusion // "")' 2>/dev/null || echo "unknown")"
-  case "${state}" in
+  case "${run_state}" in
     completed:success)
+      run_finished=1
       say "run ${run_id} completed successfully"
       exit 0
       ;;
     completed:*)
+      run_finished=1
       say "run ${run_id} completed unsuccessfully; a later hourly invocation may retry"
       exit 1
       ;;

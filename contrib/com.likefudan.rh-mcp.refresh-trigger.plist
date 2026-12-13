@@ -1,21 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Dispatches the Robinhood manifest refresh from the credential-bearing Mac.
+  Observes the Robinhood tool surface on the credential-bearing Mac and
+  dispatches the manifest refresh with the sealed result. The script runs from
+  the checkout named below; this Mac is not a GitHub Actions runner.
 
   Two things here are deliberate.
 
   There is no SessionCreate key. Setting it gives the agent its own macOS
   security session, which does not inherit the GUI session's unlocked login
-  keychain. That is what broke the Actions runner for fifteen consecutive runs:
+  keychain. That is what broke discovery for fifteen consecutive runs:
   `security` returned status 36, "User interaction is not allowed", and the
   failure surfaced as a cancelled MCP handshake rather than as a credential
-  error. `gh` also keeps its token in the keychain, so this agent would fail
-  the same way for the same reason.
+  error. `gh` also keeps its token in the keychain, so both halves of this
+  agent would fail the same way for the same reason.
 
   StartInterval rather than a GitHub cron. The script is idempotent against
   GitHub state, so hourly invocations provide bounded retries after network,
-  sleep, or provider failures without stacking runs. Once it dispatches a run,
-  it holds a macOS wake assertion until that exact workflow completes.
+  sleep, or provider failures without stacking runs. It holds a macOS wake
+  assertion through the observation and until the dispatched run completes.
 
   Install:
     cp contrib/com.likefudan.rh-mcp.refresh-trigger.plist ~/Library/LaunchAgents/

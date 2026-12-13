@@ -118,7 +118,7 @@ the offered surface on `2026.09.30`. Descriptions remain inert in this gateway
 and must not be forwarded into a model or user-facing context.
 
 <!-- manifest-automation:current-start -->
-The current source declares package version `v0.4.4` and carries
+The current source declares package version `v0.5.0` and carries
 manifest `2026.09.30`. Its full-manifest digest is:
 
 ```

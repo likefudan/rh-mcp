@@ -28,6 +28,20 @@ that carries them.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-13
+
+A minor release because it changes the enforcement path (DESIGN.md §12.5): the
+trading floor is new code between a caller and the provider. The public API,
+the error contract and the manifest are unchanged. The manifest is still
+`2026.09.30`, with full-manifest digest
+`sha256:b73100b38148174065064f6eced9040833900162de344a6d0eaa4c3bbbfff68d`, so a
+consumer changes the package pin and keeps its digest pin.
+
+**This release has not had an independent external review.** §12.4 asks for
+one when enforcement-path code changes. The externally reviewed artifacts are
+still only those recorded in §12 and `security-review/`; a consumer that needs
+a reviewed artifact should not treat this one as covered.
+
 ### Security
 
 - The Mac that holds the Robinhood credential is no longer a self-hosted
@@ -1100,7 +1114,8 @@ description changed. No disposition moved.
   than during, unlike the HTTP path.
 
 <!-- manifest-automation:release-links-start -->
-[Unreleased]: https://github.com/likefudan/rh-mcp/compare/v0.4.3...HEAD
+[Unreleased]: https://github.com/likefudan/rh-mcp/compare/v0.4.4...HEAD
+[0.5.0]: https://github.com/likefudan/rh-mcp/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/likefudan/rh-mcp/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/likefudan/rh-mcp/compare/v0.4.2...v0.4.3
 [0.4.2]: https://github.com/likefudan/rh-mcp/compare/v0.4.1...v0.4.2

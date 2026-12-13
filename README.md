@@ -190,18 +190,30 @@ browser.
 
 ### Automated manifest refresh
 
-`.github/workflows/manifest-refresh.yml` is dispatched automatically by an
-hourly, wake-aware LaunchAgent and can also be run manually. The trigger skips
-once a run is active or successful for the UTC day, retries completed failures
-at most three times, and uses `caffeinate` to keep the Mac awake until the exact
-workflow run finishes. The credential-bearing job is confined to a
-repository-scoped self-hosted Mac runner labelled `rh-mcp-probe`; it has
-read-only repository permission, receives no GitHub App private key, and runs
-two discovery-only observations one minute apart. Because Actions artifacts in
-a public repository are readable public resources, the candidate is encrypted
-on the Mac with AES-256-GCM CMS before upload; only ciphertext and a safe
-summary are retained for one day. The workflow is intentionally not
-triggerable by a pull request.
+Discovery needs the Robinhood credential, so it runs on the Mac that holds it
+— and **not as a GitHub Actions job**. An hourly, wake-aware LaunchAgent runs
+`contrib/local_refresh_trigger.sh` from the owner's own checkout. It makes two
+discovery-only observations one minute apart against the manifest currently on
+`main`, encrypts the candidate with AES-256-GCM CMS, and, when something
+changed, pushes only the ciphertext and a safe summary to a short-lived
+`observation/<id>` branch. It then dispatches
+`.github/workflows/manifest-refresh.yml` with the result, keeps the Mac awake
+until that run finishes, and deletes the branch. The trigger skips once a run
+is active or successful for the UTC day and retries failures at most three
+times; a failed local observation is dispatched too, so it counts.
+
+The Mac is deliberately not a self-hosted runner. A runner executes whatever
+workflow names its label, from any branch, as the user whose Keychain holds a
+credential that can trade; anyone able to push a branch could run code next to
+it. The code that runs on the Mac now is the checkout the owner last pulled,
+and it changes only when the owner pulls. The repository should have no
+self-hosted runner at all, and the review site refuses OIDC tokens from one.
+
+What this does not do is authenticate the observation. Anyone who can push a
+branch and dispatch the workflow can submit a made-up candidate (the
+encryption certificate is public). It can only become a pull request the
+owner must approve, or a web review the owner must sign; decisions are never
+taken from a candidate.
 
 When the tool set is unchanged, the GitHub-hosted half carries every reviewed
 decision forward, bumps the patch version, opens a PR and enables auto-merge.
@@ -216,8 +228,8 @@ refresh used to carry `allowed` onto a widened write in silence.
 
 #### Reviewing a changed tool set
 
-The probe Mac already holds the plaintext observation, so on a
-`review_required` run it also leaves a private, owner-only (`0700`/`0600`)
+The Mac already holds the plaintext observation, so on a
+`review_required` observation it also leaves a private, owner-only (`0700`/`0600`)
 review in `~/Library/Application Support/rh-mcp/pending-review/<surface>/`,
 named by the same 16-hex prefix as the Draft PR's branch:
 
@@ -260,10 +272,11 @@ and opens the manifest PR. See `review-site/README.md`.
 
 One-time repository setup:
 
-1. Add this Mac as a **repository-scoped** self-hosted Actions runner and give
-   it the custom label `rh-mcp-probe`. Install it as a launch service for the
-   macOS user whose login Keychain contains the `rh-mcp` credential. Do not
-   assign this runner to pull-request workflows.
+1. On the Mac whose login Keychain contains the `rh-mcp` credential, keep a
+   checkout of `main` and have `uv` and an authenticated `gh` installed. Do
+   **not** register the Mac as a self-hosted Actions runner. The checkout is
+   the code that runs next to the credential: update it with `git pull` only
+   after reading what changed.
 2. Create a PR GitHub App with repository permissions **Contents: read/write**
    and **Pull requests: read/write**, install it only on `likefudan/rh-mcp`, and
    configure `RH_MCP_BOT_APP_CLIENT_ID` as an Actions variable,
@@ -272,7 +285,7 @@ One-time repository setup:
 3. Configure the private key corresponding to
    `.github/manifest-observation-cert.pem` as the
    `RH_MCP_OBSERVATION_DECRYPT_KEY` Actions secret. It is used only by the
-   GitHub-hosted refresh job; the Mac job has only the public certificate.
+   GitHub-hosted jobs; the Mac has only the public certificate.
 4. Create a separate Release GitHub App with only **Contents: read/write**.
    Configure `RH_MCP_RELEASE_APP_CLIENT_ID` and
    `RH_MCP_RELEASE_APP_PRIVATE_KEY` the same way. The separate identity means
@@ -284,15 +297,16 @@ One-time repository setup:
    separate Release App (and an owner emergency bypass). This is what prevents
    the PR App's branch-writing permission from minting a release tag.
 6. Install `contrib/com.likefudan.rh-mcp.refresh-trigger.plist` as documented
-   in that file, then run `Robinhood manifest refresh` once with **Run
-   workflow**. A no-drift run should finish without a branch or PR. After that,
-   the hourly trigger is idempotent and only a changed observation creates
-   work.
+   in that file. It runs at load: a no-drift observation should show up as one
+   successful `Robinhood manifest refresh` run without a branch or PR. After
+   that, the hourly trigger is idempotent and only a changed observation
+   creates work. The workflow cannot usefully be started by hand; it only
+   records what the Mac observed.
 
-The credential-bearing job retries only the CLI's provider/runtime failure
+The local observation retries only the CLI's provider/runtime failure
 bucket (exit `1`), with bounded 5- and 15-second delays. Authentication,
 configuration and usage failures stop immediately. Detailed child-process
-stderr never enters the public Actions log: the Mac overwrites
+stderr never leaves the Mac: it overwrites
 `~/Library/Logs/rh-mcp/manifest-refresh-last-error.log` as a mode-`0600` local
 diagnostic, and removes a stale diagnostic after the next successful discovery.
 

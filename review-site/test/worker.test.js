@@ -136,7 +136,7 @@ async function githubOidcToken(claims = {}) {
     ref: "refs/heads/main",
     event_name: "workflow_dispatch",
     job_workflow_ref: "likefudan/rh-mcp/.github/workflows/manifest-refresh.yml@refs/heads/main",
-    runner_environment: "self-hosted",
+    runner_environment: "github-hosted",
     exp: Math.floor(Date.now() / 1000) + 300,
     ...claims,
   });
@@ -152,7 +152,7 @@ test("GitHub OIDC replaces the shared tokens, for the named workflow on main onl
   const upload = (token) => handle(req("/api/upload", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body: { review_id: ID, bundle: bundle(), candidate: { candidate: true } } }), env, deps);
   const use = async (claims) => { const t = await githubOidcToken(claims); deps.fetchCerts = async () => t.certs; return t.token; };
 
-  assert.equal((await upload(await use({ runner_environment: "github-hosted" }))).status, 401, "must be the probe Mac");
+  assert.equal((await upload(await use({ runner_environment: "self-hosted" }))).status, 401, "no self-hosted runner is trusted");
   assert.equal((await upload(await use({ ref: "refs/heads/feature" }))).status, 401, "must be main");
   assert.equal((await upload(await use({ repository: "someone/rh-mcp" }))).status, 401, "must be this repo");
   assert.equal((await upload(await use({ repository_id: "999" }))).status, 401, "a re-registered repository name is another repository");
@@ -165,7 +165,8 @@ test("GitHub OIDC replaces the shared tokens, for the named workflow on main onl
   const ci = (token) => handle(req(`/api/ci/reviews/${ID}/candidate`, { headers: { Authorization: `Bearer ${token}` } }), env, deps);
   assert.equal((await ci(await use({}))).status, 401, "the upload workflow cannot read");
   const applyRef = "likefudan/rh-mcp/.github/workflows/manifest-review-apply.yml@refs/heads/main";
-  assert.equal((await ci(await use({ job_workflow_ref: applyRef, runner_environment: "github-hosted" }))).status, 200);
+  assert.equal((await ci(await use({ job_workflow_ref: applyRef, runner_environment: "self-hosted" }))).status, 401, "no self-hosted runner is trusted");
+  assert.equal((await ci(await use({ job_workflow_ref: applyRef }))).status, 200);
   const reviewer = await handle(req("/api/reviews", { headers: { Authorization: `Bearer ${await use({ job_workflow_ref: applyRef })}` } }), env, deps);
   assert.equal(reviewer.status, 403, "an Actions token is not a reviewer");
 });

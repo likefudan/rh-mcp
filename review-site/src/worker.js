@@ -4,14 +4,14 @@
 //   * Pages and reviewer APIs   — Cloudflare Access (email login), re-verified
 //                                 here from the Access JWT.
 //   * POST /api/upload          — GitHub OIDC token of manifest-refresh.yml on
-//                                 main, on the self-hosted probe Mac. Can only
-//                                 add a pending review; cannot read or approve.
+//                                 main. Can only add a pending review; cannot
+//                                 read or approve.
 //   * GET  /api/ci/...          — GitHub OIDC token of the matching apply
 //                                 workflow on main. Read-only.
 //   * /api/research-runs/...    — GitHub OIDC token of ainvest's
 //                                 research-live-check.yml on main.
 //     Access lets those three path prefixes through; the OIDC token is their
-//     only credential.
+//     only credential, and it must come from a GitHub-hosted runner.
 //   * Approving, changing permissions, starting a research check — Access
 //     *and* a WebAuthn signature by a registered passkey over the exact payload.
 // The site never edits the manifest. It stores the signed approval and asks
@@ -124,7 +124,7 @@ async function requireReviewer(request, env, deps) {
 // A GitHub Actions job proves itself with an OIDC token for this site, minted
 // for one named workflow on main. The optional shared tokens still work, for
 // a setup that cannot use OIDC.
-async function githubJob(request, env, deps, workflow, selfHosted, repository = env.GITHUB_REPO) {
+async function githubJob(request, env, deps, workflow, repository = env.GITHUB_REPO) {
   const header = request.headers.get("Authorization") || "";
   if (!header.startsWith("Bearer ")) return false;
   try {
@@ -132,7 +132,6 @@ async function githubJob(request, env, deps, workflow, selfHosted, repository = 
       audience: env.ORIGIN,
       repository,
       workflow,
-      selfHosted,
       fetchCerts: deps.fetchCerts,
     });
     return true;
@@ -145,7 +144,7 @@ const UPLOAD_WORKFLOW = "manifest-refresh.yml";
 const APPLY_WORKFLOW = "manifest-review-apply.yml";
 
 async function handleUpload(request, env, deps) {
-  if (!bearer(request, env.UPLOAD_TOKEN) && !(await githubJob(request, env, deps, UPLOAD_WORKFLOW, true))) {
+  if (!bearer(request, env.UPLOAD_TOKEN) && !(await githubJob(request, env, deps, UPLOAD_WORKFLOW))) {
     return fail(401, "unauthorized");
   }
   let body;
@@ -449,7 +448,7 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
 
   const ci = path.match(/^\/api\/ci\/reviews\/([0-9a-f]{16})\/(approval|candidate)$/);
   if (ci && method === "GET") {
-    if (!bearer(request, env.CI_TOKEN) && !(await githubJob(request, env, deps, APPLY_WORKFLOW, false))) {
+    if (!bearer(request, env.CI_TOKEN) && !(await githubJob(request, env, deps, APPLY_WORKFLOW))) {
       return fail(401, "unauthorized");
     }
     const value = await getJson(env, `reviews/${ci[1]}/${ci[2]}.json`);
@@ -458,7 +457,7 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
 
   const ciChange = path.match(/^\/api\/ci\/changes\/([0-9a-f]{16})\/approval$/);
   if (ciChange && method === "GET") {
-    if (!bearer(request, env.CI_TOKEN) && !(await githubJob(request, env, deps, PERMISSION_WORKFLOW, false))) {
+    if (!bearer(request, env.CI_TOKEN) && !(await githubJob(request, env, deps, PERMISSION_WORKFLOW))) {
       return fail(401, "unauthorized");
     }
     const value = await getJson(env, `changes/${ciChange[1]}/approval.json`);
@@ -473,7 +472,7 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
     if ((what === "approval" && method !== "GET") || (what === "result" && method !== "POST")) {
       return fail(405, "method not allowed");
     }
-    if (!(await githubJob(request, env, deps, RESEARCH_WORKFLOW, false, RESEARCH_REPO))) {
+    if (!(await githubJob(request, env, deps, RESEARCH_WORKFLOW, RESEARCH_REPO))) {
       return fail(401, "unauthorized");
     }
     if (what === "result") return handleResearchResult(request, env, id);

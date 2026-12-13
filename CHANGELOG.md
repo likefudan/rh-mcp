@@ -30,6 +30,15 @@ that carries them.
 
 ### Security
 
+- The Mac that holds the Robinhood credential is no longer a self-hosted
+  Actions runner. A runner runs any workflow that names its label, from any
+  branch, beside a credential that can trade. Discovery is now run by the
+  LaunchAgent from the owner's own checkout
+  (`manifest_automation.py observe-locally`); only the encrypted candidate and
+  a safe summary reach GitHub, on a short-lived `observation/<id>` branch, and
+  every job of `manifest-refresh.yml` is GitHub-hosted. The review site
+  accepts GitHub OIDC tokens from GitHub-hosted runners only, and the
+  classified review is uploaded by the hosted job, not by the Mac.
 - Trading floor (`rh_mcp.trading_floor`): order-ticket argument names are now
   refused at any depth of the call arguments and of a declared input schema,
   not only at the top level, and a name that acts on a position without a
@@ -52,8 +61,7 @@ that carries them.
   passkey is registered, so nothing is accepted yet), re-applies every
   `tool_review.py` rule, and the `manifest-review-apply` workflow opens a PR
   that still needs the owner's GitHub approval.
-- The probe Mac uploads the classified review when `RH_MCP_REVIEW_SITE_URL` is
-  set, using a token kept on the Mac, not in GitHub.
+- The classified review is uploaded to the site by the refresh workflow.
 
 ### Added
 

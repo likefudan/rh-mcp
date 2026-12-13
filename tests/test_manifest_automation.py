@@ -322,19 +322,206 @@ def test_candidate_is_authenticated_ciphertext_before_artifact_upload(tmp_path: 
     assert json.loads(decrypted.read_text()) == candidate_from_active()
 
 
-def test_credential_job_cannot_be_triggered_by_a_pull_request_or_read_app_secrets() -> None:
+def test_no_workflow_runs_on_the_credential_bearing_mac() -> None:
+    """The Mac is not a runner, so no branch can schedule code next to the token."""
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        jobs = path.read_text().split("jobs:", 1)[1]
+        code = "\n".join(line for line in jobs.splitlines() if not line.lstrip().startswith("#"))
+        assert "self-hosted" not in code, path.name
+        assert "rh-mcp-probe" not in code, path.name
+        assert "macos" not in code.lower(), path.name
+
+
+def test_receiving_job_holds_no_secret_and_the_workflow_takes_no_pull_request() -> None:
     workflow = (ROOT / ".github/workflows/manifest-refresh.yml").read_text()
     trigger, jobs = workflow.split("jobs:", 1)
-    discover, hosted = jobs.split("  prepare_refresh_pr:", 1)
-    assert "pull_request" not in trigger
-    assert "pull_request_target" not in trigger
-    assert "runs-on: [self-hosted, macOS, ARM64, rh-mcp-probe]" in discover
-    assert "RH_MCP_BOT_APP_PRIVATE_KEY" not in discover
-    assert "RH_MCP_OBSERVATION_DECRYPT_KEY" not in discover
-    assert "contents: write" not in discover
+    receive, hosted = jobs.split("  prepare_refresh_pr:", 1)
+    assert "pull_request" not in trigger.split("workflow_dispatch:", 1)[1]
+    assert "runs-on: ubuntu-latest" in receive
+    assert "secrets." not in receive
+    assert "id-token" not in receive
+    assert "contents: write" not in workflow
+    assert "check-observation" in receive
+    # Dispatch inputs reach the shell only through the environment, never by
+    # being pasted into a script.
+    for line in receive.splitlines():
+        if "${{ inputs." in line:
+            assert re.fullmatch(
+                r"\s+(if: inputs\.state == .*|(ref|[A-Z_]+): \$\{\{ inputs\.\w+ \}\})", line
+            ), line
+    assert "steps.check.outputs.state" in receive
     assert "actions/create-github-app-token" in hosted
     assert "candidate.cms" in hosted
     assert "RH_MCP_OBSERVATION_DECRYPT_KEY" in hosted
+
+
+class FakeGh:
+    """Records `gh api` calls and answers object creation with a sha."""
+
+    def __init__(self, manifest: bytes = b"") -> None:
+        self.manifest = manifest
+        self.calls: list[tuple[tuple[str, ...], Any]] = []
+
+    def __call__(self, arguments: Any, stdin: bytes | None) -> bytes:
+        payload = json.loads(stdin) if stdin else None
+        self.calls.append((tuple(arguments), payload))
+        if stdin is None:
+            return self.manifest
+        return json.dumps({"sha": f"sha{len(self.calls)}"}).encode()
+
+
+DISPATCH_ID = "0f8fad5b-d9cb-469f-a165-70867728950e"
+MANIFEST_BYTES = (ROOT / "src/rh_mcp/manifests/read-manifest.json").read_bytes()
+
+
+def test_local_observation_reads_the_manifest_from_main_not_the_checkout(tmp_path: Path) -> None:
+    gh = FakeGh(MANIFEST_BYTES)
+    path = automation.fetch_main_manifest("likefudan/rh-mcp", tmp_path / "m.json", gh)
+    assert path.stat().st_mode & 0o077 == 0
+    assert load_manifest_file(path).digest == load_active_manifest().digest
+    ((arguments, _),) = gh.calls
+    assert arguments[-1] == (
+        "repos/likefudan/rh-mcp/contents/src/rh_mcp/manifests/read-manifest.json?ref=main"
+    )
+    with pytest.raises(Exception):  # noqa: B017, PT011 - any manifest loading refusal
+        automation.fetch_main_manifest("likefudan/rh-mcp", tmp_path / "bad.json", FakeGh(b"{}"))
+
+
+def test_only_ciphertext_and_the_summary_reach_the_hand_off_branch(tmp_path: Path) -> None:
+    import base64
+
+    out = tmp_path / "observation"
+    out.mkdir()
+    (out / "candidate.cms").write_bytes(b"\x30\x82sealed")
+    (out / "summary.json").write_text('{"state": "refresh"}')
+    gh = FakeGh()
+    branch = automation.publish_observation(out, "likefudan/rh-mcp", DISPATCH_ID, gh)
+    assert branch == f"observation/{DISPATCH_ID}"
+    endpoints = [arguments[3] for arguments, _ in gh.calls]
+    assert endpoints == [
+        f"repos/likefudan/rh-mcp/git/{kind}"
+        for kind in ("blobs", "blobs", "trees", "commits", "refs")
+    ]
+    payloads = [payload for _, payload in gh.calls]
+    assert base64.b64decode(payloads[0]["content"]) == b"\x30\x82sealed"
+    assert [item["path"] for item in payloads[2]["tree"]] == ["candidate.cms", "summary.json"]
+    assert payloads[3]["parents"] == [], "shares no history with main"
+    assert payloads[4] == {"ref": f"refs/heads/observation/{DISPATCH_ID}", "sha": "sha4"}
+
+    (out / "candidate.json").write_text("{}")
+    refused = FakeGh()
+    with pytest.raises(AutomationError, match="not sealed"):
+        automation.publish_observation(out, "likefudan/rh-mcp", DISPATCH_ID, refused)
+    assert refused.calls == []
+
+
+def _observe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: str, gh: FakeGh
+) -> dict[str, str]:
+    summary = classify_candidate(candidate_from_active(), ROOT / automation.MANIFEST_REPO_PATH)
+    summary = type(summary)(**{**summary.__dict__, "state": state})
+
+    def fake_probe(**kwargs: Any) -> Any:
+        assert kwargs["manifest_path"] == tmp_path / "main-manifest.json"
+        out = kwargs["output_dir"]
+        out.mkdir()
+        (out / "candidate.cms").write_bytes(b"sealed")
+        (out / "summary.json").write_text("{}")
+        return summary
+
+    monkeypatch.setattr(automation, "probe", fake_probe)
+    monkeypatch.setattr(automation, "preflight_credential", lambda *a, **k: None)
+    fields = tmp_path / "fields"
+    automation.observe_locally(
+        repository="likefudan/rh-mcp",
+        dispatch_id=DISPATCH_ID,
+        work_dir=tmp_path,
+        fields_path=fields,
+        settle_seconds=0,
+        certificate=ROOT / ".github/manifest-observation-cert.pem",
+        executable=tmp_path / "rh-mcp",
+        review_dir=None,
+        gh=gh,
+    )
+    return dict(line.split("=", 1) for line in fields.read_text().splitlines())
+
+
+def test_no_drift_publishes_nothing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    gh = FakeGh(MANIFEST_BYTES)
+    fields = _observe(tmp_path, monkeypatch, "no_drift", gh)
+    assert fields["state"] == "no_drift"
+    assert fields["observation_branch"] == ""
+    assert len(gh.calls) == 1, "only the manifest was read"
+
+
+def test_drift_publishes_the_sealed_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fields = _observe(tmp_path, monkeypatch, "refresh", FakeGh(MANIFEST_BYTES))
+    assert fields["state"] == "refresh"
+    assert re.fullmatch(r"[0-9a-f]{16}", fields["surface_short"])
+    assert fields["observation_branch"] == f"observation/{DISPATCH_ID}"
+
+
+def test_a_failed_local_observation_leaves_probe_failed_for_the_trigger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*_: Any, **__: Any) -> None:
+        raise AutomationError("credential store unreadable")
+
+    monkeypatch.setattr(automation, "preflight_credential", refuse)
+    fields = tmp_path / "fields"
+    with pytest.raises(AutomationError):
+        automation.observe_locally(
+            repository="likefudan/rh-mcp",
+            dispatch_id=DISPATCH_ID,
+            work_dir=tmp_path,
+            fields_path=fields,
+            settle_seconds=0,
+            certificate=ROOT / ".github/manifest-observation-cert.pem",
+            executable=tmp_path / "rh-mcp",
+            gh=FakeGh(MANIFEST_BYTES),
+        )
+    assert fields.read_text().splitlines()[0] == "state=probe_failed"
+    for bad in ("not-a-uuid", DISPATCH_ID.upper()):
+        with pytest.raises(AutomationError, match="UUID"):
+            automation.observe_locally(
+                repository="likefudan/rh-mcp",
+                dispatch_id=bad,
+                work_dir=tmp_path,
+                fields_path=fields,
+                settle_seconds=0,
+                certificate=tmp_path / "c",
+                executable=tmp_path / "rh-mcp",
+                gh=FakeGh(),
+            )
+
+
+def test_the_hosted_job_accepts_only_the_observation_the_dispatch_named(tmp_path: Path) -> None:
+    digest = "sha256:" + "ab" * 32
+    short = "ab" * 8
+    box = tmp_path / "observation"
+    box.mkdir()
+    (box / ".git").mkdir()
+    (box / "candidate.cms").write_bytes(b"sealed")
+    summary = {"state": "refresh", "provider_surface_digest": digest}
+    write_json(box / "summary.json", summary)
+    output = tmp_path / "out"
+    automation.check_received_observation(box, "refresh", short, output)
+    assert output.read_text() == f"state=refresh\nsurface_short={short}\n"
+
+    with pytest.raises(AutomationError, match="does not match"):
+        automation.check_received_observation(box, "review_required", short)
+    with pytest.raises(AutomationError, match="different provider surface"):
+        automation.check_received_observation(box, "refresh", "cd" * 8)
+    with pytest.raises(AutomationError, match="only a refresh or a review"):
+        automation.check_received_observation(box, "no_drift", short)
+    (box / "run.sh").write_text("echo hi")
+    with pytest.raises(AutomationError, match="unexpected files"):
+        automation.check_received_observation(box, "refresh", short)
+    (box / "run.sh").unlink()
+    (box / "candidate.cms").unlink()
+    (box / "candidate.cms").symlink_to(box / "summary.json")
+    with pytest.raises(AutomationError, match="not a regular file"):
+        automation.check_received_observation(box, "refresh", short)
 
 
 def test_release_requires_bot_identity_current_approval_and_narrow_diff() -> None:
@@ -886,6 +1073,17 @@ def test_upload_review_sends_bundle_and_candidate_over_https(
         review_dir, short, manifest_path, "https://trading.llmat.dev", token, opener=opener
     )
     assert link == f"https://trading.llmat.dev/#/review/{short}"
+    # The hosted job passes the candidate it decrypted; no review directory exists there.
+    automation.upload_review(
+        tmp_path / "absent",
+        short,
+        manifest_path,
+        "https://trading.llmat.dev",
+        token,
+        opener=opener,
+        candidate_path=tmp_path / "c.json",
+    )
+    assert json.loads(sent.pop().data) == json.loads(sent[0].data)
     (request,) = sent
     assert request.full_url == "https://trading.llmat.dev/api/upload"
     assert request.get_header("Authorization") == "Bearer secret"
@@ -966,9 +1164,10 @@ def test_upload_review_prefers_a_github_oidc_token_inside_actions(
 
 def test_review_site_jobs_prove_themselves_with_oidc_not_a_shared_secret() -> None:
     refresh = (ROOT / ".github/workflows/manifest-refresh.yml").read_text()
-    discover = refresh.split("jobs:", 1)[1].split("  prepare_refresh_pr:", 1)[0]
-    assert "id-token: write" in discover
-    assert "secrets." not in discover
+    review = refresh.split("  open_tool_set_review:", 1)[1]
+    assert "id-token: write" in review
+    assert "upload-review" in review
+    assert "RH_MCP_REVIEW" not in review.replace("RH_MCP_REVIEW_SITE_URL", "")
     apply = (ROOT / ".github/workflows/manifest-review-apply.yml").read_text()
     assert "id-token: write" in apply
     assert "RH_MCP_REVIEW_CI_TOKEN" not in apply

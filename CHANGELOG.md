@@ -31,11 +31,12 @@ that carries them.
 ## [0.5.0] — 2026-12-13
 
 A minor release because it changes the enforcement path (DESIGN.md §12.5): the
-trading floor is new code between a caller and the provider. The public API,
-the error contract and the manifest are unchanged. The manifest is still
-`2026.09.30`, with full-manifest digest
-`sha256:b73100b38148174065064f6eced9040833900162de344a6d0eaa4c3bbbfff68d`, so a
-consumer changes the package pin and keeps its digest pin.
+trading floor is new code between a caller and the provider. The public API
+and the error contract are unchanged. It also carries the reviewed manifest
+`2026.12.13` (below), with full-manifest digest
+`sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4`, so a consumer changes
+both pins. Robinhood's live surface no longer matches `2026.09.30`: a gateway
+still pinned to it reports `not_ready` for every read.
 
 **This release has not had an independent external review.** §12.4 asks for
 one when enforcement-path code changes. The externally reviewed artifacts are
@@ -106,6 +107,38 @@ a reviewed artifact should not treat this one as covered.
   carry a structured schema diff.
 - `mcp` floor raised to `>=2.2.0` (advisories fixed in 2.2.0); lock moves to
   `mcp`/`mcp-types` 2.3.0. Full suite and every security-review suite pass on it.
+- The hosted review upload sends its own `User-Agent`: Cloudflare's Browser
+  Integrity Check refused urllib's default with 403 before the Worker saw it,
+  so every upload had failed silently. The review page shows one table with a
+  pre-filled, editable recommendation per row.
+
+### Manifest
+
+#### `2026.12.13` — 28 additions, all denied; 7 allowed reads widened and kept
+
+Digest: `sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4`
+
+Reviewed in the browser and passkey-signed by the owner (web review
+`af74fcef44d07562`, `manifest-reviews/af74fcef44d07562.md`). The provider
+surface grew from 76 to 104 tools; none disappeared.
+
+- All 28 new tools are `denied`: advanced (OCO) order place / review / cancel
+  and `decline_trade_approval` (trading-shaped, never allowed; the
+  `place_advanced_order` description asks agents to skip confirmation and is
+  quoted nowhere), four banking and credit-card reads, nine Legend chart
+  writes, and ten reads no consumer uses (advanced orders, trade approvals,
+  Legend charts and indicators).
+- Seven already-allowed reads gained optional inputs and were kept allowed
+  after review: `get_earnings_calendar` (`end_date`, `symbols`),
+  `get_equity_orders` and `get_option_orders` (`agent_initiated`,
+  `state_group`, `updated_at_gte`), `get_equity_positions` (`nonzero`),
+  `get_equity_technical_indicators` (`symbols`; `symbol` no longer required),
+  `get_index_quotes` (`symbols`; `instrument_ids` no longer required) and
+  `get_pnl_trade_history` (`asset_classes`). No order-ticket argument, no
+  annotation change.
+- 40 other tools changed only schema detail or description text; their
+  decisions carry forward. The allowed surface is still exactly 35 reads plus
+  11 non-trading mutations; 58 tools are denied.
 
 ## [0.4.4] — 2026-09-30
 

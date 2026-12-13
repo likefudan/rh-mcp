@@ -1,0 +1,217 @@
+{
+  "assertion": {
+    "authenticator_data": "sjuaO72Ai_uzgPFjjPF3PFp8hYYTQ4hGbhoFjDRtsAMdAAAAAA",
+    "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiS0I1eDhEVGozT2stSjAzcFVKUHJiWExUQWFwT21UNnY4ZWRwdXR6UDVQTSIsIm9yaWdpbiI6Imh0dHBzOi8vdHJhZGluZy5sbG1hdC5kZXYiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+    "credential_id": "i4jgUfsfTMgTld3ilCrEUfpkCVk",
+    "signature": "MEYCIQCsfAA3XrvXTtvS5TqM7tHeG94pzI2HrSsMTSyXaR7OvQIhAL_2Yo97s16F9Qv2cuTHBbTiCQ_PIONL21qWmAQVXoGi"
+  },
+  "format": "rh-mcp-review-approval/1",
+  "signed": {
+    "base_manifest_digest": "sha256:b73100b38148174065064f6eced9040833900162de344a6d0eaa4c3bbbfff68d",
+    "candidate_sha256": "b0d3d89c8861caf55eb66af6787f62467a6f45009eaa4a8fb9e2aab09eaf0a6b",
+    "decisions": {
+      "added": {
+        "add_legend_drawing": {
+          "capability": "add_legend_drawing",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "add_legend_indicator": {
+          "capability": "add_legend_indicator",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "cancel_advanced_order": {
+          "capability": "cancel_advanced_order",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Order-shaped: it places, cancels or decides on trades. rh-mcp never exposes trading. Denied."
+        },
+        "create_legend_custom_indicator": {
+          "capability": "create_legend_custom_indicator",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "decline_trade_approval": {
+          "capability": "decline_trade_approval",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Order-shaped: it places, cancels or decides on trades. rh-mcp never exposes trading. Denied."
+        },
+        "delete_legend_drawing": {
+          "capability": "delete_legend_drawing",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "get_advanced_orders": {
+          "capability": "get_advanced_orders",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_bank_accounts": {
+          "capability": "get_bank_accounts",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Reads banking or credit-card data: sensitive, and no consumer needs it. Default-deny."
+        },
+        "get_banking_transactions": {
+          "capability": "get_banking_transactions",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Reads banking or credit-card data: sensitive, and no consumer needs it. Default-deny."
+        },
+        "get_credit_card_account": {
+          "capability": "get_credit_card_account",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Reads banking or credit-card data: sensitive, and no consumer needs it. Default-deny."
+        },
+        "get_credit_transactions": {
+          "capability": "get_credit_transactions",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Reads banking or credit-card data: sensitive, and no consumer needs it. Default-deny."
+        },
+        "get_legend_chart_values": {
+          "capability": "get_legend_chart_values",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_charts": {
+          "capability": "get_legend_charts",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_custom_indicators": {
+          "capability": "get_legend_custom_indicators",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_drawings": {
+          "capability": "get_legend_drawings",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_indicator_catalog": {
+          "capability": "get_legend_indicator_catalog",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_indicators": {
+          "capability": "get_legend_indicators",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_layouts": {
+          "capability": "get_legend_layouts",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_legend_script_reference": {
+          "capability": "get_legend_script_reference",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_trade_approval_setting": {
+          "capability": "get_trade_approval_setting",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "get_trade_approvals": {
+          "capability": "get_trade_approvals",
+          "disposition": "denied",
+          "mutates": false,
+          "rationale": "Read-only, but no consumer uses it today. Default-deny; open later by a signed permission change if needed."
+        },
+        "place_advanced_order": {
+          "capability": "place_advanced_order",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Order-shaped: it places, cancels or decides on trades. rh-mcp never exposes trading. Denied."
+        },
+        "remove_legend_indicator": {
+          "capability": "remove_legend_indicator",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "review_advanced_order": {
+          "capability": "review_advanced_order",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Order-shaped: it places, cancels or decides on trades. rh-mcp never exposes trading. Denied."
+        },
+        "set_legend_chart_settings": {
+          "capability": "set_legend_chart_settings",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "update_legend_custom_indicator": {
+          "capability": "update_legend_custom_indicator",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "update_legend_drawing": {
+          "capability": "update_legend_drawing",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        },
+        "update_legend_indicator": {
+          "capability": "update_legend_indicator",
+          "disposition": "denied",
+          "mutates": true,
+          "rationale": "Changes state in the Robinhood account; no consumer needs this write. Default-deny."
+        }
+      },
+      "changed_allowed": {
+        "get_earnings_calendar": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        },
+        "get_equity_orders": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        },
+        "get_equity_positions": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        },
+        "get_equity_technical_indicators": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        },
+        "get_index_quotes": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        },
+        "get_option_orders": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        },
+        "get_pnl_trade_history": {
+          "action": "keep",
+          "rationale": "The provider widened inputs of an already-allowed read (new optional filters or relaxed requirements); still read-only, no order arguments. Kept allowed."
+        }
+      },
+      "removed": []
+    },
+    "review_id": "af74fcef44d07562"
+  }
+}

@@ -71,6 +71,7 @@ from rh_mcp.manifest import (  # noqa: E402
 from rh_mcp.trading_floor import (  # noqa: E402
     name_tokens,
     schema_order_arguments,
+    schema_read_filter_arguments,
     trading_name_reasons,
 )
 from rh_mcp.validation import json_safe  # noqa: E402
@@ -231,13 +232,20 @@ def classify_tool(
     reasons: list[str] = []
 
     name_reasons = trading_name_reasons(name)
-    order_args = schema_order_arguments(input_schema)
+    order_args = schema_order_arguments(input_schema, name)
     reasons.extend(name_reasons)
     if order_args:
         flags.append("ORDER_ARGUMENTS")
         reasons.append(f"declares order-ticket argument(s): {', '.join(order_args)}")
     if name_reasons:
         flags.append("TRADING_SHAPED_NAME")
+    filter_args = schema_read_filter_arguments(input_schema, name)
+    if filter_args:
+        flags.append("ORDER_WORD_FILTER")
+        reasons.append(
+            f"a read that filters by order word(s): {', '.join(filter_args)}; "
+            "allowed by the floor only because nothing sizes, prices or routes an order"
+        )
 
     account_tokens = sorted(set(tokens) & ACCOUNT_CONTROL_TOKENS)
     account_args = sorted(set(_properties(input_schema)) & ACCOUNT_ARGUMENTS)
@@ -273,9 +281,7 @@ def classify_tool(
         mutates = False
         reasons.append(f"name starts with read verb {verb!r}")
         if order_args:
-            reasons.append(
-                "order-ticket names used as read filters; the transport floor refuses them"
-            )
+            reasons.append("order-ticket names on a read; the transport floor refuses them")
     else:
         category = CATEGORY_UNKNOWN
         mutates = True
@@ -512,9 +518,16 @@ def _changed_risk(entry: ManifestEntry, change: ToolChange, tool: Mapping[str, A
             "ALLOWED_INPUT_WIDENED: "
             + "; ".join(f"{c.path or '(root)'} {c.kind}" for c in widenings)
         )
-    order_args = schema_order_arguments(tool["input_schema"])
+    order_args = schema_order_arguments(tool["input_schema"], entry.provider_tool_name)
     if order_args:
         risk.append(f"ALLOWED_GAINED_ORDER_ARGUMENTS: {', '.join(order_args)}")
+    # Shown, not refused: a read filtering by an order word (`side`) is still
+    # a read, but the reviewer should see that the word is there.
+    filters = schema_read_filter_arguments(tool["input_schema"], entry.provider_tool_name)
+    old_filters = schema_read_filter_arguments(entry.input_schema, entry.provider_tool_name)
+    gained = sorted(set(filters) - set(old_filters))
+    if gained:
+        risk.append(f"ALLOWED_READ_GAINED_FILTER_ARGUMENTS: {', '.join(gained)}")
     old_hint = entry.annotations.get("readOnlyHint")
     new_hint = (tool.get("annotations") or {}).get("readOnlyHint")
     if not entry.mutates and old_hint is True and new_hint is not True:

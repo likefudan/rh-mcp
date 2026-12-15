@@ -85,6 +85,13 @@ def test_every_reviewed_order_tool_classifies_as_trading() -> None:
             {"side": {"type": "string"}},
             {"readOnlyHint": True},
             "read",
+            "ORDER_WORD_FILTER",
+        ),
+        (
+            "get_bond_quote",
+            {"quantity": {"type": "number"}},
+            {"readOnlyHint": True},
+            "read",
             "ORDER_ARGUMENTS",
         ),
         ("update_margin_settings", {}, {}, "account_control", None),
@@ -183,9 +190,20 @@ def test_a_description_only_change_needs_no_review() -> None:
 def test_an_allowed_read_gaining_an_order_argument_needs_review() -> None:
     candidate = candidate_from_active()
     tool = next(t for t in candidate["tools"] if t["provider_tool_name"] == "get_portfolio")
-    tool["input_schema"]["properties"]["side"] = {"type": "string"}
+    tool["input_schema"]["properties"]["quantity"] = {"type": "number"}
     (changed,) = diff_surface(candidate, MANIFEST).of("changed")
     assert any(r.startswith("ALLOWED_GAINED_ORDER_ARGUMENTS") for r in changed.risk)
+
+
+def test_an_allowed_read_gaining_only_a_filter_is_shown_but_not_called_an_order() -> None:
+    """`get_equity_orders` gained `side` on 2026-12-15, to filter its history."""
+    candidate = candidate_from_active()
+    tool = next(t for t in candidate["tools"] if t["provider_tool_name"] == "get_equity_orders")
+    tool["input_schema"]["properties"]["side"] = {"type": "string"}
+    (changed,) = diff_surface(candidate, MANIFEST).of("changed")
+    assert not any(r.startswith("ALLOWED_GAINED_ORDER_ARGUMENTS") for r in changed.risk)
+    assert "ALLOWED_READ_GAINED_FILTER_ARGUMENTS: side" in changed.risk
+    assert any(r.startswith("ALLOWED_INPUT_WIDENED") for r in changed.risk)
 
 
 # -- worksheet and apply ---------------------------------------------------

@@ -118,7 +118,7 @@ the offered surface on `2026.09.30`. Descriptions remain inert in this gateway
 and must not be forwarded into a model or user-facing context.
 
 <!-- manifest-automation:current-start -->
-The current source declares package version `v0.5.0` and carries
+The current source declares package version `v0.6.0` and carries
 manifest `2026.12.13`. Its full-manifest digest is:
 
 ```
@@ -235,7 +235,7 @@ named by the same 16-hex prefix as the Draft PR's branch:
 
 - `review.md` — every added, removed and changed tool, with a **suggested
   category** (`trading`, `account_control`, `mutation`, `evaluate`, `read`,
-  `unknown`), **risk flags** (`ORDER_ARGUMENTS`, `TRADING_SHAPED_NAME`,
+  `unknown`), **risk flags** (`ORDER_ARGUMENTS`, `ORDER_WORD_FILTER`, `TRADING_SHAPED_NAME`,
   `READ_ONLY_HINT_CONFLICT`, `ACCOUNT_SCOPED`, `DESTRUCTIVE_HINT`,
   `DESCRIPTION_DIRECTIVE`, …), the reasons, and a schema diff marking every
   widening;

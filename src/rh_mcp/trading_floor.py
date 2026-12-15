@@ -25,10 +25,13 @@ separation is still not the boundary (DESIGN §3). The floor closes the
 realistic failure — a buggy adapter that imports `_open_provider_session` and
 passes `place_equity_order` — and the review mistake, not a hostile process.
 
-Calibrated against the reviewed manifest `2026.09.30`: no allowed entry
-matches, and every live order, order-review, order-preview, exercise and
-cancel tool does. Both directions are asserted in `tests/test_trading_floor.py`
-so a provider rename or a review error surfaces in CI.
+Calibrated against the reviewed manifest: no allowed entry matches, and
+every live order, order-review, order-preview, exercise and cancel tool does.
+One deliberate softening: a plain `get_`/`list_` read may carry the few
+filter-like order words in `READ_FILTER_ARGUMENT_NAMES` (order history
+filtered by `side`); see the comment there. Both directions are asserted in
+`tests/test_trading_floor.py` so a provider rename or a review error surfaces
+in CI.
 
 Stdlib only; imported by the transport and by the offline review tooling.
 """
@@ -79,9 +82,9 @@ POSITION_ACTION_TOKENS: Final[frozenset[str]] = frozenset(
 ORDER_NOUN_TOKENS: Final[frozenset[str]] = frozenset({"order", "orders", "trade", "trades"})
 READ_PREFIX_TOKENS: Final[frozenset[str]] = frozenset({"get", "list"})
 
-# Argument keys, at any depth, that only an order ticket needs. None of the 46
-# allowed tools declares any of them; every equity/option/crypto order tool
-# declares several.
+# Argument keys, at any depth, that an order ticket needs. Every
+# equity/option/crypto order tool declares several. A plain read may carry the
+# few listed in READ_FILTER_ARGUMENT_NAMES below, and none of the others.
 ORDER_ARGUMENT_NAMES: Final[frozenset[str]] = frozenset(
     {
         "side",
@@ -102,6 +105,17 @@ ORDER_ARGUMENT_NAMES: Final[frozenset[str]] = frozenset(
         "destination_account",
         "source_account",
     }
+)
+
+# The subset of those names that a read also uses, to *filter* what it lists:
+# order history by `side`, by `order_type`. On a plain `get_`/`list_` tool
+# whose name is not otherwise trading-shaped these do not make a ticket. A
+# ticket still needs what stays refused everywhere: a size, a price, legs, an
+# account to move money between. Robinhood added `side` as a filter to
+# `get_equity_orders` on 2026-12-15, and without this the floor, which no
+# review can override, would have denied that read for good.
+READ_FILTER_ARGUMENT_NAMES: Final[frozenset[str]] = frozenset(
+    {"side", "order_type", "time_in_force", "market_hours", "position_effect"}
 )
 
 _TOKEN_SPLIT = re.compile(r"[^a-z0-9]+")
@@ -129,9 +143,29 @@ def trading_name_reasons(name: str) -> tuple[str, ...]:
     return tuple(reasons)
 
 
-def order_argument_names(names: Iterable[str]) -> tuple[str, ...]:
-    """The order-ticket argument names among `names`, sorted."""
-    return tuple(sorted({name for name in names if name.lower() in ORDER_ARGUMENT_NAMES}))
+def is_plain_read_name(name: str) -> bool:
+    """A `get_`/`list_` name with nothing trading-shaped in it."""
+    tokens = name_tokens(name)
+    return bool(tokens) and tokens[0] in READ_PREFIX_TOKENS and not trading_name_reasons(name)
+
+
+def order_argument_names(names: Iterable[str], tool_name: str = "") -> tuple[str, ...]:
+    """The order-ticket argument names among `names`, sorted.
+
+    For a plain read (`tool_name`), names that are also ordinary filters are
+    not counted. With no tool name every listed name counts.
+    """
+    refused = ORDER_ARGUMENT_NAMES
+    if tool_name and is_plain_read_name(tool_name):
+        refused = ORDER_ARGUMENT_NAMES - READ_FILTER_ARGUMENT_NAMES
+    return tuple(sorted({name for name in names if name.lower() in refused}))
+
+
+def read_filter_argument_names(names: Iterable[str], tool_name: str) -> tuple[str, ...]:
+    """Filter names a plain read is allowed to carry; for the reviewer to see."""
+    if not is_plain_read_name(tool_name):
+        return ()
+    return tuple(sorted({name for name in names if name.lower() in READ_FILTER_ARGUMENT_NAMES}))
 
 
 # The walks below are iterative, so depth costs nothing, and bounded by the
@@ -182,21 +216,30 @@ def _argument_keys(arguments: Any) -> Iterable[str]:
             stack.extend(node)
 
 
-def schema_order_arguments(input_schema: Any) -> tuple[str, ...]:
+def schema_order_arguments(input_schema: Any, tool_name: str = "") -> tuple[str, ...]:
     """Order-ticket property names an input schema declares, at any depth.
 
     A ticket wrapped in an object (`{"order": {"side": ...}}`) is still a
-    ticket. A schema too large to check is reported as one.
+    ticket. A schema too large to check is reported as one. Give `tool_name`
+    to let a plain read keep its filters.
     """
     try:
-        return order_argument_names(_schema_property_names(input_schema))
+        return order_argument_names(_schema_property_names(input_schema), tool_name)
     except ValueError:
         return ("<too large to check>",)
 
 
+def schema_read_filter_arguments(input_schema: Any, tool_name: str) -> tuple[str, ...]:
+    """Filter-like order words a plain read's input schema declares."""
+    try:
+        return read_filter_argument_names(_schema_property_names(input_schema), tool_name)
+    except ValueError:
+        return ()
+
+
 def is_trading_shaped(name: str, input_schema: Any = None) -> bool:
     """True when the name or the declared input looks like an order or a transfer."""
-    return bool(trading_name_reasons(name) or schema_order_arguments(input_schema))
+    return bool(trading_name_reasons(name) or schema_order_arguments(input_schema, name))
 
 
 def refuses_call(name: str, arguments: Mapping[str, Any]) -> bool:
@@ -204,17 +247,21 @@ def refuses_call(name: str, arguments: Mapping[str, Any]) -> bool:
     if trading_name_reasons(name):
         return True
     try:
-        return bool(order_argument_names(_argument_keys(arguments)))
+        return bool(order_argument_names(_argument_keys(arguments), name))
     except ValueError:
         return True
 
 
 __all__ = [
     "ORDER_ARGUMENT_NAMES",
+    "READ_FILTER_ARGUMENT_NAMES",
+    "is_plain_read_name",
     "is_trading_shaped",
     "name_tokens",
     "order_argument_names",
+    "read_filter_argument_names",
     "refuses_call",
     "schema_order_arguments",
+    "schema_read_filter_arguments",
     "trading_name_reasons",
 ]

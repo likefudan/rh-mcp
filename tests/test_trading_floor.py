@@ -16,6 +16,9 @@ import pytest
 from rh_mcp.errors import ErrorCode, GatewayError
 from rh_mcp.manifest import PACKAGED_MANIFEST_PATH, load_active_manifest, load_manifest_text
 from rh_mcp.trading_floor import (
+    ORDER_ARGUMENT_NAMES,
+    READ_FILTER_ARGUMENT_NAMES,
+    is_plain_read_name,
     is_trading_shaped,
     name_tokens,
     refuses_call,
@@ -99,16 +102,58 @@ def test_plausible_reads_are_not_refused_forever(name: str) -> None:
     assert not refuses_call(name, {"symbol": "AAPL"})
 
 
-@pytest.mark.parametrize("key", ["side", "quantity", "limit_price", "time_in_force", "legs"])
+@pytest.mark.parametrize(
+    "key",
+    sorted(ORDER_ARGUMENT_NAMES - READ_FILTER_ARGUMENT_NAMES),
+)
 def test_order_ticket_arguments_are_refused_on_any_name(key: str) -> None:
     assert refuses_call("get_equity_quotes", {"symbols": ["AAPL"], key: "x"})
+    assert is_trading_shaped("get_equity_orders", {"properties": {key: {}}})
     assert not refuses_call("get_equity_quotes", {"symbols": ["AAPL"]})
 
 
+@pytest.mark.parametrize("key", sorted(READ_FILTER_ARGUMENT_NAMES))
+def test_a_plain_read_may_filter_by_an_order_word(key: str) -> None:
+    """Robinhood added `side` to `get_equity_orders` as a history filter."""
+    schema = {"type": "object", "properties": {key: {"type": "string"}, "limit": {}}}
+    assert not is_trading_shaped("get_equity_orders", schema)
+    assert not refuses_call("get_equity_orders", {key: "buy", "limit": 50})
+    # A filter beside a size or a price is a ticket again.
+    assert is_trading_shaped("get_equity_orders", {"properties": {key: {}, "quantity": {}}})
+    assert refuses_call("get_equity_orders", {key: "buy", "quantity": 1})
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["synthetic_quote", "update_watchlist", "set_alert", "preview_scan", "orders", "getaway"],
+)
+def test_only_a_get_or_list_name_keeps_its_filters(name: str) -> None:
+    assert is_trading_shaped(name, {"properties": {"side": {}}})
+    assert refuses_call(name, {"side": "buy"})
+
+
+@pytest.mark.parametrize("name", ["get_and_place_equity_order", "list_then_cancel", "get_transfer"])
+def test_a_read_prefix_does_not_excuse_a_trading_name(name: str) -> None:
+    assert not is_plain_read_name(name)
+    assert is_trading_shaped(name, {"properties": {"side": {}}})
+
+
+def test_the_filter_words_are_few_and_none_sizes_prices_or_moves_money() -> None:
+    assert READ_FILTER_ARGUMENT_NAMES < ORDER_ARGUMENT_NAMES
+    assert READ_FILTER_ARGUMENT_NAMES == {
+        "side",
+        "order_type",
+        "time_in_force",
+        "market_hours",
+        "position_effect",
+    }
+
+
 def test_nested_order_ticket_arguments_are_refused() -> None:
-    assert refuses_call("get_equity_quotes", {"request": {"order": [{"side": "buy"}]}})
+    assert refuses_call("get_equity_quotes", {"request": {"order": [{"quantity": 1}]}})
+    assert refuses_call("synthetic_quote", {"request": {"order": [{"side": "buy"}]}})
     assert not refuses_call("get_equity_quotes", {"filter": {"symbols": ["AAPL"]}})
-    deep: dict[str, Any] = {"side": "buy"}
+    deep: dict[str, Any] = {"quantity": 1}
     for _ in range(200):
         deep = {"next": [deep]}
     assert refuses_call("get_equity_quotes", deep)

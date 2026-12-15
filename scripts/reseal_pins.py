@@ -128,6 +128,7 @@ def _reseal_table(
     entries: list[ManifestEntry],
     opened: set[str],
     closed: set[str],
+    rederive: frozenset[str] = frozenset(),
 ) -> str:
     select, derive = TABLES[name]
     start, end = _table_span(text, name)
@@ -144,8 +145,11 @@ def _reseal_table(
         derived = derive(entry)
         if capability in pinned:
             if pinned[capability] != derived:
-                raise ResealError(f"{name}[{capability!r}] no longer matches its pin")
-            rows[capability] = pinned[capability]
+                if capability not in rederive:
+                    raise ResealError(f"{name}[{capability!r}] no longer matches its pin")
+                rows[capability] = derived
+            else:
+                rows[capability] = pinned[capability]
         elif capability in opened:
             rows[capability] = derived
         else:
@@ -161,6 +165,9 @@ _COUNTS: tuple[tuple[str, Callable[[list[ManifestEntry]], int]], ...] = (
     (r"assert len\(reads\) == \d+", lambda es: sum(e.read_allowed and not e.mutates for e in es)),
     (r"assert len\(writes\) == \d+", lambda es: sum(e.read_allowed and e.mutates for e in es)),
     (r"assert len\(allowed\) == \d+", lambda es: sum(e.read_allowed for e in es)),
+    (r"assert len\(manifest\.entries\) == \d+", len),
+    (r"assert len\(annotated\) == \d+", lambda es: sum(bool(e.annotations) for e in es)),
+    (r"assert len\(unannotated\) == \d+", lambda es: sum(not e.annotations for e in es)),
     (
         r"assert len\(manifest\.read_capabilities\) == \d+",
         lambda es: sum(e.read_allowed for e in es),
@@ -220,6 +227,93 @@ def reseal_test_pins(test_path: Path, previous_text: str, new_text: str) -> list
     test_path.write_text(text, encoding="utf-8")
     subprocess.run(("ruff", "format", "--quiet", str(test_path)), check=False)
     return changed
+
+
+def check_review_shape(
+    previous: Mapping[str, Any], new: Mapping[str, Any], decisions: Mapping[str, Any]
+) -> tuple[set[str], set[str], frozenset[str], dict[str, str]]:
+    """What a signed tool review may move in the pins, or a refusal.
+
+    The owner's passkey signature binds the whole observed candidate (its
+    SHA-256) and a decision on every added, removed and risky changed tool.
+    So, beyond what `check_disposition_only` allows, a review may:
+
+    * add tools, each with the disposition the signature gave it;
+    * deny an allowed tool the signature denied (`changed_allowed: deny`);
+    * change the schemas of tools that stay allowed: their pinned rows are
+      re-derived from the signed candidate.
+
+    It may not remove a tool (the exact denied-set test is written by hand),
+    change `mutates` or `capability` of a kept tool, or move any disposition the
+    signature did not decide. Returns (opened, closed, re-derived, decided).
+    """
+    old = {e["provider_tool_name"]: e for e in previous["entries"]}
+    now = {e["provider_tool_name"]: e for e in new["entries"]}
+    added_names = set(now) - set(old)
+    removed_names = set(old) - set(now)
+    if removed_names:
+        raise ResealError(
+            f"tools were removed ({', '.join(sorted(removed_names))}); re-pin by hand"
+        )
+    added = decisions.get("added") or {}
+    changed = decisions.get("changed_allowed") or {}
+    if set(added) != added_names:
+        raise ResealError("the signed decisions do not cover exactly the added tools")
+    opened: set[str] = set()
+    closed: set[str] = set()
+    rederive: set[str] = set()
+    decided: dict[str, str] = {}
+    for name in sorted(added_names):
+        entry = now[name]
+        if entry["disposition"] != added[name]["disposition"]:
+            raise ResealError(f"{name} does not carry its signed disposition")
+        capability = entry.get("capability") or name
+        decided[capability] = entry["disposition"]
+        if entry["disposition"] == "allowed":
+            opened.add(capability)
+    for name in sorted(set(now) & set(old)):
+        entry, before = now[name], old[name]
+        for key in ("capability", "mutates"):
+            if entry.get(key) != before.get(key):
+                raise ResealError(f"{name}.{key} changed; a review never moves it")
+        capability = entry.get("capability") or name
+        denied_on_review = name in changed and changed[name].get("action") == "deny"
+        if entry["disposition"] != before["disposition"]:
+            if not (denied_on_review and entry["disposition"] == "denied"):
+                raise ResealError(
+                    f"{name} moved to {entry['disposition']} without a signed decision"
+                )
+            closed.add(capability)
+            decided[capability] = "denied"
+        elif entry["disposition"] == "allowed" and (
+            entry.get("input_schema") != before.get("input_schema")
+            or entry.get("output_schema") != before.get("output_schema")
+        ):
+            rederive.add(capability)
+    return opened, closed, frozenset(rederive), decided
+
+
+def reseal_review_pins(
+    test_path: Path, previous_text: str, new_text: str, decisions: Mapping[str, Any]
+) -> list[str]:
+    """Carry a passkey-signed tool review into the test literals."""
+    opened, closed, rederive, decided = check_review_shape(
+        json.loads(previous_text), json.loads(new_text), decisions
+    )
+    entries = list(load_manifest_text(new_text).entries)
+    text = test_path.read_text(encoding="utf-8")
+    for name in TABLES:
+        text = _reseal_table(text, name, entries, opened, closed, rederive)
+    if decided:
+        text = _reseal_overrides(text, decided)
+    for pattern, count in _COUNTS:
+        prefix = pattern.split(r" == ")[0].replace("\\", "")
+        text, n = re.subn(pattern, f"{prefix} == {count(entries)}", text)
+        if n == 0:
+            raise ResealError(f"no count matched {pattern!r}")
+    test_path.write_text(text, encoding="utf-8")
+    subprocess.run(("ruff", "format", "--quiet", str(test_path)), check=False)
+    return sorted(set(decided) | rederive)
 
 
 def main(argv: list[str] | None = None) -> int:

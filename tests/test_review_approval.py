@@ -588,3 +588,146 @@ def test_paired_tools_cannot_be_split(tmp_path: Path) -> None:
     review_approval.apply_permission_approval(
         _approval(both, passkey.assert_(both)), MANIFEST, _registry(passkey)
     )
+
+
+# ---------------------------------------------------------------------------
+# A signed tool review carried into a release-shaped commit (`apply --reseal`)
+
+
+def _shape_pair() -> tuple[dict[str, Any], dict[str, Any]]:
+    previous = json.loads(MANIFEST.read_text())
+    return previous, copy.deepcopy(previous)
+
+
+def _first(document: dict[str, Any], disposition: str) -> dict[str, Any]:
+    return next(
+        e for e in document["entries"] if e["disposition"] == disposition and not e.get("mutates")
+    )
+
+
+def test_review_shape_rederives_a_kept_allowed_tool_whose_schema_moved() -> None:
+    from reseal_pins import check_review_shape
+
+    previous, new = _shape_pair()
+    entry = _first(new, "allowed")
+    entry["input_schema"] = {
+        **(entry.get("input_schema") or {}),
+        "description": "moved by the provider",
+    }
+    opened, closed, rederive, decided = check_review_shape(
+        previous, new, {"added": {}, "removed": [], "changed_allowed": {}}
+    )
+    assert (opened, closed, decided) == (set(), set(), {})
+    assert rederive == {entry["capability"]}
+
+
+def test_review_shape_takes_added_tools_with_their_signed_disposition() -> None:
+    from reseal_pins import check_review_shape
+
+    previous, new = _shape_pair()
+    template = _first(new, "allowed")
+    new["entries"].append({**copy.deepcopy(template), "provider_tool_name": "get_x",
+                           "capability": "get_x"})  # fmt: skip
+    signed = {"get_x": {"capability": "get_x", "disposition": "allowed", "mutates": False}}
+    opened, closed, _, decided = check_review_shape(
+        previous, new, {"added": signed, "changed_allowed": {}}
+    )
+    assert opened == {"get_x"} and closed == set() and decided == {"get_x": "allowed"}
+
+    signed["get_x"]["disposition"] = "denied"
+    with pytest.raises(Exception, match="signed disposition"):
+        check_review_shape(previous, new, {"added": signed, "changed_allowed": {}})
+    with pytest.raises(Exception, match="exactly the added tools"):
+        check_review_shape(previous, new, {"added": {}, "changed_allowed": {}})
+
+
+def test_review_shape_refuses_what_the_signature_did_not_decide() -> None:
+    from reseal_pins import check_review_shape
+
+    previous, new = _shape_pair()
+    new["entries"].pop()
+    with pytest.raises(Exception, match="re-pin by hand"):
+        check_review_shape(previous, new, {"added": {}, "changed_allowed": {}})
+
+    previous, new = _shape_pair()
+    entry = _first(new, "allowed")
+    entry["disposition"] = "denied"
+    with pytest.raises(Exception, match="without a signed decision"):
+        check_review_shape(previous, new, {"added": {}, "changed_allowed": {}})
+    _, closed, _, decided = check_review_shape(
+        previous,
+        new,
+        {"added": {}, "changed_allowed": {entry["provider_tool_name"]: {"action": "deny"}}},
+    )
+    assert closed == {entry["capability"]} and decided == {entry["capability"]: "denied"}
+
+    previous, new = _shape_pair()
+    entry = _first(new, "denied")
+    entry["disposition"] = "allowed"
+    with pytest.raises(Exception, match="without a signed decision"):
+        check_review_shape(previous, new, {"added": {}, "changed_allowed": {}})
+
+    previous, new = _shape_pair()
+    _first(new, "allowed")["mutates"] = True
+    with pytest.raises(Exception, match="never moves it"):
+        check_review_shape(previous, new, {"added": {}, "changed_allowed": {}})
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git is not installed")
+def test_a_resealed_web_review_is_a_releasable_commit(tmp_path: Path) -> None:
+    """`apply --reseal` leaves a tree whose manifest tests pass and the release check accepts."""
+    if not subprocess.run(
+        ["git", "-C", str(ROOT), "describe", "--tags", "--abbrev=0"], capture_output=True
+    ).stdout:
+        pytest.skip("no release tag in this checkout")
+    clone = tmp_path / "repo"
+    subprocess.run(["git", "clone", "--quiet", str(ROOT), str(clone)], check=True)
+    for rel in ("scripts", "tests", "src"):  # this checkout's working tree, not HEAD
+        shutil.rmtree(clone / rel)
+        shutil.copytree(ROOT / rel, clone / rel, ignore=shutil.ignore_patterns("__pycache__"))
+    git = ["git", "-C", str(clone), "-c", "user.name=t", "-c", "user.email=t@example.invalid"]
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", "base"], check=True)
+    base = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+
+    passkey = OpensslPasskey(tmp_path)
+    candidate = _candidate()
+    # Every allowed entry ships an output schema (pinned by digest).
+    candidate["tools"][-2]["output_schema"] = {"type": "object"}
+    signed = _signed(candidate)
+    (tmp_path / "candidate.json").write_text(json.dumps(candidate))
+    (tmp_path / "approval.json").write_text(json.dumps(_approval(signed, passkey.assert_(signed))))
+    (tmp_path / "passkeys.json").write_text(
+        json.dumps({"rp_id": RP_ID, "origin": ORIGIN, "passkeys": [passkey.entry]})
+    )
+    env = {**os.environ, "PYTHONPATH": str(clone / "src")}
+    applied = subprocess.run(
+        [
+            sys.executable, "scripts/review_approval.py", "apply",
+            "--candidate", str(tmp_path / "candidate.json"),
+            "--approval", str(tmp_path / "approval.json"),
+            "--passkeys", str(tmp_path / "passkeys.json"),
+            "--record-dir", "manifest-reviews",
+            "--reseal",
+        ],
+        cwd=clone, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert applied.returncode == 0, applied.stderr
+    assert "::warning::" not in applied.stderr, applied.stderr
+    record = (clone / "manifest-reviews/0123456789abcdef.md").read_text()
+    assert "Not re-pinned" not in record
+    changelog = (clone / "CHANGELOG.md").read_text()
+    assert "passkey-signed tool review" in changelog and "get_bond_quotes" in changelog
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "--quiet", "-m", "reseal"], check=True)
+
+    tests = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/test_manifest.py"],
+        cwd=clone, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert tests.returncode == 0, tests.stdout[-3000:]
+    verified = subprocess.run(
+        [sys.executable, "scripts/verify_release_pr.py", base, "HEAD"],
+        cwd=clone, env=env, capture_output=True, text=True,
+    )  # fmt: skip
+    assert verified.returncode == 0, verified.stderr

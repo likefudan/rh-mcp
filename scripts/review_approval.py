@@ -35,7 +35,7 @@ import json
 import subprocess
 import sys
 import tempfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -340,6 +340,63 @@ def _reseal_permission_release(
     )
 
 
+def _review_changelog_entry(
+    approval: Mapping[str, Any], document: Mapping[str, Any], summary: list[str]
+) -> Callable[[str, str], str]:
+    signed = approval["signed"]
+    decisions = signed["decisions"]
+
+    def entry(old_version: str, new_version: str) -> str:
+        lines = []
+        for name, d in sorted((decisions.get("added") or {}).items()):
+            reason = str(d.get("rationale", "")).strip()
+            lines.append(f"- new `{name}` → {d['disposition']}: {reason}")
+        for name, d in sorted((decisions.get("changed_allowed") or {}).items()):
+            reason = str(d.get("rationale", "")).strip()
+            lines.append(f"- changed `{name}` → {d['action']}: {reason}")
+        body = "\n".join(lines) or "- No tool needed a decision; schemas moved only."
+        facts = "\n".join(f"- {line}" for line in summary if not line.startswith("Next:"))
+        return (
+            f"## [{new_version}] — {str(document['reviewer']['reviewed_at'])[:10]}\n\n"
+            "### Manifest\n\n"
+            f"#### `{document['manifest_version']}` — passkey-signed tool review\n\n"
+            f"```\n{document[FULL_MANIFEST_DIGEST_FIELD]}\n```\n\n"
+            f"Reviewed in the browser and passkey-signed by the owner (web review "
+            f"`{signed['review_id']}`, `manifest-reviews/{signed['review_id']}.md`), "
+            f"relative to `{old_version}`:\n\n{body}\n\n{facts}\n"
+        )
+
+    return entry
+
+
+def _reseal_review_release(
+    previous_text: str,
+    manifest_path: Path,
+    document: Mapping[str, Any],
+    approval: Mapping[str, Any],
+    summary: list[str],
+) -> None:
+    """Carry a signed tool review into a release-shaped commit."""
+    import manifest_automation
+    import reseal_pins
+
+    reseal_pins.reseal_review_pins(
+        REPO_ROOT / "tests/test_manifest.py",
+        previous_text,
+        manifest_path.read_text(encoding="utf-8"),
+        approval["signed"]["decisions"],
+    )
+    manifest_automation.reseal_release_files(
+        REPO_ROOT,
+        json.loads(previous_text)[FULL_MANIFEST_DIGEST_FIELD],
+        document,
+        _review_changelog_entry(approval, document, summary),
+        manifest_automation._comparison_base(
+            REPO_ROOT, manifest_automation._read_version(REPO_ROOT / "pyproject.toml")
+        ),
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="review_approval")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -352,6 +409,11 @@ def main(argv: list[str] | None = None) -> int:
     apply.add_argument("--manifest", type=Path, default=PACKAGED_MANIFEST_PATH)
     apply.add_argument("--passkeys", type=Path, default=PASSKEYS_PATH)
     apply.add_argument("--record-dir", type=Path, required=True)
+    apply.add_argument(
+        "--reseal",
+        action="store_true",
+        help="also re-pin tests, bump the patch version and write the changelog",
+    )
     perm = sub.add_parser(
         "apply-permissions", help="verify, then write a manifest with changed permissions"
     )
@@ -410,17 +472,33 @@ def main(argv: list[str] | None = None) -> int:
         review_id = str(approval["signed"]["review_id"])
         if not review_id.isalnum():
             raise ReviewError("review id must be alphanumeric")
-        args.manifest.write_text(
-            json.dumps(document, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        previous_text = args.manifest.read_text(encoding="utf-8")
+        plain_summary = list(summary)
+        if args.reseal:
+            summary = [line for line in summary if not line.startswith(("Next:", "README,"))]
+            summary.append(
+                "Release files (test pins, README/DESIGN, CHANGELOG, patch version) "
+                "are resealed in the same commit."
+            )
+        _write_outputs(
+            args, document, review_id, render_record(approval, passkey, document, summary), approval
         )
-        args.record_dir.mkdir(parents=True, exist_ok=True)
-        (args.record_dir / f"{review_id}.md").write_text(
-            render_record(approval, passkey, document, summary), encoding="utf-8"
-        )
-        (args.record_dir / f"{review_id}.approval.json").write_text(
-            json.dumps(approval, indent=2, ensure_ascii=False, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        if args.reseal:
+            try:
+                _reseal_review_release(
+                    previous_text, args.manifest, document, approval, plain_summary
+                )
+            except Exception as exc:  # noqa: BLE001 - the PR still records the decision
+                note = (
+                    "\n> **Not re-pinned automatically:** "
+                    f"{type(exc).__name__}: {exc}. Update `tests/test_manifest.py`, the "
+                    "version and the changelog by hand before merging.\n"
+                )
+                record_path = args.record_dir / f"{review_id}.md"
+                record_path.write_text(
+                    record_path.read_text(encoding="utf-8") + note, encoding="utf-8"
+                )
+                print(f"::warning::automatic re-pin failed: {exc}", file=sys.stderr)
         print("\n".join(summary))
     except (ReviewError, OSError, ValueError, KeyError) as exc:
         print(f"refused: {exc}", file=sys.stderr)

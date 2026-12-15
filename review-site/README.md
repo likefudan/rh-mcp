@@ -15,6 +15,15 @@ By the owner's decision of 2026-12-12 the workflow approves that PR itself
 once the signature verifies, and it merges and is released without a further
 click on GitHub. A changed tool set from the hourly refresh still needs the
 owner's approval on GitHub.
+A release is requested here too (`#/release`, `kind: release`): the page shows
+the head of `main`, the version it declares and its changelog section, and the
+passkey signs exactly that version and commit.
+`.github/workflows/release-tag.yml` → `scripts/release_approval.py verify`
+checks the signature, that the commit is on `main` and declares that
+unreleased version, and then tags it with the Release App; `release.yml`
+builds and publishes from the tag as before. The page reads the public
+repository through the GitHub API.
+
 Discovery stays on the Mac: the Robinhood token can trade, so it never leaves
 the Keychain. The site only ever sees tool **schemas**.
 
@@ -38,8 +47,9 @@ reviewer ──(Cloudflare Access + passkey)──▶ page: decide, sign with pa
 | A GitHub account or token that can merge to `main` | change the manifest, the workflows and the passkey list; this is the root of trust and the passkey does not defend it | nothing here stops it; a trading-shaped tool additionally needs a change to `rh_mcp.trading_floor`, which is ordinary code in the same repository |
 | Worker / R2 / Cloudflare account | withhold or replay a review, show a misleading page | forge or alter a signed decision (key is on your device; public key is in git), allow a trading-shaped tool, merge |
 | Write access to the repository | dispatch `manifest-refresh.yml` with a made-up observation, which adds a fake pending review | approve it |
-| A GitHub OIDC token (10 min, minted per job) | upload (only `manifest-refresh.yml` on main) or read an approval (only `manifest-review-apply.yml` on main) | approve |
-| Dispatch token | start the apply workflow | make it accept an unsigned review |
+| A GitHub OIDC token (10 min, minted per job) | upload (only `manifest-refresh.yml` on main) or read an approval (only the matching apply workflow or `release-tag.yml` on main) | approve |
+| Dispatch token | start the apply workflow or `release-tag.yml` | make either accept an unsigned request |
+| The passkey together with the Access login | change tool permissions within the rules; release what is already on `main` | put code on `main`, release a commit that is not on `main`, move a tag, open a trading-shaped tool |
 
 Trading-shaped tools are refused in the page, in the Worker, by
 `tool_review.py apply`, and by the manifest loader (`rh_mcp.trading_floor`).

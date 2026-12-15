@@ -220,6 +220,7 @@ function renderNav() {
     el("div", { class: "group" }, "审核"),
     link("#/reviews", "⚑", "新工具审核", c && c.pending ? c.pending : null, r.startsWith("#/review")),
     link("#/history", "☰", "审核记录", null, r === "#/history"),
+    link("#/release", "⬆", "发布", null, r === "#/release"),
     el("div", { class: "group" }, "ainvest"),
     link("#/research", "✦", "研究检查", null, r === "#/research"),
     el("div", { class: "group" }, "账户"),
@@ -859,6 +860,76 @@ async function showResearch() {
     list.runs.length ? list.runs.map((run) => researchRunCard(run, retry)) : el("div", { class: "card empty" }, "还没有运行过。"));
 }
 
+// ---------------------------------------------------------------- releases
+
+const RELEASE_STATE = { approved: "已签名", dispatched: "已交给 GitHub" };
+
+async function showRelease() {
+  const seq = routeSeq;
+  const [config, state, list] = await Promise.all([api("/api/config"), api("/api/release"), api("/api/releases")]);
+  const msg = el("div", { class: "message" });
+  const actions = "https://github.com/" + state.repo + "/actions";
+  async function retry(id) {
+    try { await api("/api/releases/" + id + "/dispatch", { method: "POST" }); } catch (error) { alert2("重试失败：" + error.message); }
+    if (seq === routeSeq) showRelease();
+  }
+  async function start(button) {
+    button.disabled = true;
+    msg.replaceChildren(el("div", { class: "muted" }, "请用 passkey 确认…"));
+    const payload = {
+      kind: "release",
+      repo: state.repo,
+      request_id: newChangeId(),
+      version: state.version,
+      commit: state.commit,
+      issued_at: new Date().toISOString().replace(/[.][0-9]+Z$/, "Z"),
+    };
+    try {
+      const assertion = await signWithPasskey(payload, config);
+      const result = await api("/api/releases", { method: "POST", body: JSON.stringify({ signed: payload, assertion }) });
+      msg.replaceChildren(el("div", { class: "callout info" }, result.dispatched
+        ? "已签名（编号 " + result.id + "）。GitHub 会先核对签名和提交，再打标签 v" + state.version + "，随后自动构建并发布。"
+        : "已签名保存，但通知 GitHub 失败：" + result.error + "。可以在下面重试。",
+        " ", el("a", { href: actions, target: "_blank", rel: "noopener" }, "查看 GitHub 运行 ↗")));
+      setTimeout(() => { if (seq === routeSeq) showRelease(); }, 1500);
+    } catch (error) {
+      button.disabled = false;
+      const problems = error.body && error.body.problems;
+      msg.replaceChildren(el("div", { class: "callout" }, "发布失败：" + error.message,
+        problems ? el("ul", {}, problems.map((p) => el("li", {}, p))) : null));
+    }
+  }
+  const startButton = el("button", { class: "primary" }, "用 passkey 签名并发布 v" + state.version);
+  startButton.addEventListener("click", () => start(startButton));
+  const refresh = el("button", { onclick: () => showRelease() }, "刷新");
+  renderFor(seq,
+    el("h1", {}, "发布 rh-mcp"),
+    el("p", { class: "sub-title" }, "发布就是在 main 的最新提交上打一个版本标签，之后的构建、签名证明和发布由 GitHub 自动完成。你的 passkey 签的是下面这个版本号和提交；GitHub 工作流会自己再核对签名、确认提交在 main 上且版本号一致，才会打标签。标签一旦打上不能改。签名 15 分钟内有效。"),
+    el("div", { class: "card" },
+      el("div", { class: "row" },
+        el("strong", {}, "v" + state.version),
+        el("span", { class: "muted" }, "上一个发布：" + (state.latest_release || "无")),
+        el("span", { style: "margin-left:auto" }, state.tag_exists ? "已发布" : "尚未发布")),
+      el("div", { class: "muted" }, "提交 " + state.commit.slice(0, 12) + " · " + String(state.committed_at || "").replace("T", " ").slice(0, 16) + " UTC"),
+      el("div", {}, state.commit_message || ""),
+      el("p", {}, el("a", { href: "https://github.com/" + state.repo + "/commit/" + state.commit, target: "_blank", rel: "noopener" }, "在 GitHub 上看这个提交 ↗")),
+      state.notes ? el("pre", {}, state.notes) : el("div", { class: "callout" }, "更新日志里没有 v" + state.version + " 这一节，GitHub 会拒绝发布。")),
+    state.tag_exists
+      ? el("div", { class: "callout info" }, "main 上的版本 v" + state.version + " 已经发布过了。要发新版本，先合并一个提升版本号的改动。")
+      : el("div", { class: "row", style: "margin-top:12px" }, startButton),
+    msg,
+    el("div", { class: "row", style: "margin-top:24px" }, el("h2", { style: "margin:0" }, "发布记录"), refresh),
+    list.releases.length
+      ? list.releases.map((r) => el("div", { class: "card" },
+        el("div", { class: "row" },
+          el("strong", {}, "v" + r.version),
+          el("span", { class: "muted" }, r.id + " · " + String(r.approved_at || "").replace("T", " ").slice(0, 16) + " UTC · " + String(r.commit || "").slice(0, 12)),
+          el("span", { style: "margin-left:auto" }, RELEASE_STATE[r.state] || r.state)),
+        r.dispatch_error ? el("div", { class: "callout" }, "通知 GitHub 失败：" + r.dispatch_error, " ",
+          el("button", { onclick: () => retry(r.id) }, "重试")) : null))
+      : el("div", { class: "card empty" }, "还没有从这里发布过。"));
+}
+
 // ---------------------------------------------------------------- router
 
 async function route() {
@@ -878,6 +949,7 @@ async function route() {
     else if (currentRoute === "#/history") await showHistory();
     else if (currentRoute === "#/settings") await showSettings();
     else if (currentRoute === "#/research") await showResearch();
+    else if (currentRoute === "#/release") await showRelease();
     else await showOverview();
   } catch (error) {
     app.replaceChildren(el("div", { class: "callout" }, "出错了：" + error.message));

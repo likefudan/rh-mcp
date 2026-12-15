@@ -383,6 +383,54 @@ export function validateResearchResult(body) {
   return { format: body.format, run_url: body.run_url, outcome: body.outcome, summary: body.summary };
 }
 
+// --- releases ----------------------------------------------------------------
+// The owner signs "tag this commit of main as this version". The site only
+// stores the request and asks GitHub to act; release-tag.yml verifies the
+// signature again, and that the commit is on main and declares that version.
+export const RELEASE_KIND = "release";
+export const RELEASE_WORKFLOW = "release-tag.yml";
+export const RELEASE_VERSION = /^(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)$/;
+export const COMMIT_SHA = /^[0-9a-f]{40}$/;
+
+export function validateReleaseRequest(signed, repo, now = Date.now()) {
+  const problems = [];
+  const need = (ok, message) => ok || problems.push(message);
+  if (!signed || typeof signed !== "object") return ["the request is not an object"];
+  need(
+    JSON.stringify(Object.keys(signed).sort()) === JSON.stringify(["commit", "issued_at", "kind", "repo", "request_id", "version"]),
+    "the request must have exactly kind, repo, request_id, version, commit and issued_at",
+  );
+  need(signed.kind === RELEASE_KIND, "this is not a release request");
+  need(signed.repo === repo, "the request must name " + repo);
+  need(REVIEW_ID.test(signed.request_id || ""), "request id must be 16 hex characters");
+  need(typeof signed.version === "string" && RELEASE_VERSION.test(signed.version), "version must be X.Y.Z");
+  need(typeof signed.commit === "string" && COMMIT_SHA.test(signed.commit), "commit must be a full 40-hex commit id");
+  const issued = Date.parse(signed.issued_at);
+  need(
+    typeof signed.issued_at === "string" && /Z$/.test(signed.issued_at) && !Number.isNaN(issued),
+    "issued_at must be a UTC ISO time ending in Z",
+  );
+  if (!Number.isNaN(issued)) {
+    need(issued <= now + RESEARCH_MAX_SKEW_MS && now - issued <= RESEARCH_MAX_AGE_MS, "the request is stale; sign again");
+  }
+  return problems;
+}
+
+// The version a pyproject.toml declares, and the changelog section for it.
+export function projectVersion(pyproject) {
+  const match = /^version = "([0-9]+[.][0-9]+[.][0-9]+)"$/m.exec(String(pyproject));
+  return match ? match[1] : null;
+}
+
+export function changelogSection(changelog, version) {
+  const lines = String(changelog).split("\n");
+  const start = lines.findIndex((line) => line.startsWith("## [" + version + "]"));
+  if (start < 0) return null;
+  let end = lines.findIndex((line, i) => i > start && line.startsWith("## ["));
+  if (end < 0) end = lines.length;
+  return lines.slice(start, end).join("\n").trim().slice(0, 20000);
+}
+
 // A recommended decision for every item of a review bundle, so the reviewer
 // can read one table and accept it instead of writing 35 rationales. Shipped
 // to the page as source text (see ui.js), so it must not use backticks,

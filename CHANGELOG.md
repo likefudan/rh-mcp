@@ -62,6 +62,26 @@ consumer changes both pins. Robinhood's live surface no longer matches
   `ALLOWED_GAINED_ORDER_ARGUMENTS`, so the page recommends keeping it while
   still naming the word.
 
+### Added
+
+- A release can be requested on the review site instead of by pushing the tag
+  from the owner's machine. The "发布" page shows the head of `main`, the
+  version it declares and its changelog section; the owner signs
+  `{version, commit}` with a passkey. `.github/workflows/release-tag.yml`
+  fetches the request over GitHub OIDC and `scripts/release_approval.py`
+  refuses it unless the signature verifies against
+  `.github/reviewer-passkeys.json` on `main`, the request is recent and names
+  this repository, the commit is on `main`, declares the signed version and
+  has a changelog section for it, and the version is newer than every
+  existing release. Only then does the release App create the annotated tag;
+  `release.yml` is unchanged and still builds, tests, attests and publishes
+  from the tag.
+
+  What changes in the trust model: the passkey, which until now could decide
+  tool permissions, can also decide when code already merged to `main` is
+  released. It cannot put code on `main`, choose a commit that is not there,
+  or move a tag. Pushing an annotated tag by hand still works.
+
 ### Manifest
 
 #### `2026.12.15` — `get_equity_orders` gained history filters and stays allowed

@@ -912,10 +912,14 @@ ALLOWED_READ_INPUT_SURFACES: Final[dict[str, tuple[frozenset[str], frozenset[str
                 "agent_initiated",
                 "created_at_gte",
                 "cursor",
+                "limit",
                 "order_id",
                 "placed_agent",
-                "state",
+                # 2026.12.15: a filter on order history, kept by the owner's
+                # signed web review cca6b43d34b4c761. `state` became `states`.
+                "side",
                 "state_group",
+                "states",
                 "symbol",
                 "updated_at_gte",
             }
@@ -1155,7 +1159,7 @@ ALLOWED_INPUT_CONSTRAINT_DIGESTS: Final[dict[str, str]] = {
     "get_equity_historicals": (
         "sha256:a437c4b4a0c6ebf9b65cc42196f9b6ad828e6875b4e6373e2edf8342c10b4e1f"
     ),
-    "get_equity_orders": "sha256:e9e9a5a207fa5f26a3febf3e87b4435cd397bc50946cba601c6d04d2d7936f89",
+    "get_equity_orders": "sha256:23d3e33bd4fc0c3f5e7e95a6288399c85f567924b6fc9986d25553ee5037deb8",
     "get_equity_positions": (
         "sha256:cf90fa243131dcf52f135ee3f80582cc0f226c37f6c3461c96fe66373d68e8a3"
     ),
@@ -1403,7 +1407,7 @@ class TestTheShippedManifest:
     # Pin the digest. Any edit to the manifest moves it, which is the point:
     # a permission change must show up as a deliberate diff in this constant,
     # not as a quiet edit to a 450 KB JSON file. Consumers pin this same value.
-    SHIPPED_DIGEST = "sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4"
+    SHIPPED_DIGEST = "sha256:909b7346e8b7a9c7837890d934fef798cb0e93a8552ce17d5554b0cc7434e3b0"
 
     # Robinhood's own description of the first of these is "Place a real equity
     # order with real money". If a change ever flips one of these to allowed,

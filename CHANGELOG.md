@@ -31,8 +31,11 @@ that carries them.
 ## [0.6.0] — 2026-12-15
 
 A minor release because it changes the enforcement path (DESIGN.md §12.5), and
-this time it **relaxes** it. Not externally reviewed. The manifest is
-unchanged from 0.5.0.
+this time it **relaxes** it. Not externally reviewed. It also carries the
+reviewed manifest `2026.12.15` (below), with full-manifest digest
+`sha256:909b7346e8b7a9c7837890d934fef798cb0e93a8552ce17d5554b0cc7434e3b0`, so a
+consumer changes both pins. Robinhood's live surface no longer matches
+`2026.12.13`: a gateway still pinned to it reports `not_ready`.
 
 ### Changed
 
@@ -58,6 +61,22 @@ unchanged from 0.5.0.
   (or `ORDER_WORD_FILTER` on a new tool) instead of
   `ALLOWED_GAINED_ORDER_ARGUMENTS`, so the page recommends keeping it while
   still naming the word.
+
+### Manifest
+
+#### `2026.12.15` — `get_equity_orders` gained history filters and stays allowed
+
+Digest: `sha256:909b7346e8b7a9c7837890d934fef798cb0e93a8552ce17d5554b0cc7434e3b0`
+
+Reviewed in the browser and passkey-signed by the owner (web review
+`cca6b43d34b4c761`, `manifest-reviews/cca6b43d34b4c761.md`). The tool set is
+unchanged at 104: 46 allowed, 58 denied. No disposition moved.
+
+- `get_equity_orders` (allowed read): the provider added `limit`, `side` and
+  `states` and removed `state`. All three filter or page order history. The
+  owner kept the read; see the trading-floor change above for why `side` no
+  longer blocks it. A caller that passed `state` must pass `states`.
+- Six denied entries moved only in their output schemas.
 
 ## [0.5.0] — 2026-12-13
 

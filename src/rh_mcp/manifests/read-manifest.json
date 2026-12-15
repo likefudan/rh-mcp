@@ -2,12 +2,12 @@
   "manifest_format_version": "1.2",
   "canonicalization_version": "rh-canon-1",
   "digest_algorithm": "sha256",
-  "manifest_version": "2026.12.13",
-  "provider_surface_digest": "sha256:af74fcef44d07562bb58c9b782824041360217af3e0ba7dc44691bbf331cdf3a",
-  "observed_at": "2026-12-13T10:59:31.009628+00:00",
+  "manifest_version": "2026.12.15",
+  "provider_surface_digest": "sha256:cca6b43d34b4c7616dd5d83bdae9d2c61133fafbb62c5aaf22fc008b89060aaa",
+  "observed_at": "2026-12-15T01:34:42.818210+00:00",
   "reviewer": {
     "name": "likefudan",
-    "reviewed_at": "2026-12-13T11:23:36.864153+00:00"
+    "reviewed_at": "2026-12-15T10:04:09.840987+00:00"
   },
   "entries": [
     {
@@ -3703,7 +3703,7 @@
                         "additionalProperties": false
                       }
                     },
-                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity, tax_lots and post_only. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
+                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity and tax_lots. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
                     "additionalProperties": false
                   },
                   "expires_at": {
@@ -3750,7 +3750,7 @@
         "additionalProperties": false
       },
       "annotations": {},
-      "schema_digest": "sha256:4186a64744fd2458cb035ecf81646c1e15a45a768241fd00f1b9d1ecfe03997c",
+      "schema_digest": "sha256:aea30d3389614a512e18b2ad41a1529d3da8ff429d8ad46d15fbef8e7441a8d2",
       "metadata_digest": "sha256:657a4f2e5858ab522714b47f88e8a6302a564209f9e8744721dd4154a589d7cf"
     },
     {
@@ -7739,7 +7739,7 @@
       "mutates": false,
       "rationale": "Reviewed read. Returns account, market, or reference data without changing provider state.",
       "provider_tool_name": "get_equity_orders",
-      "description": "Fetch equity orders for an account — list mode (newest first; open and closed, including fills, cancellations, rejections) or single-order mode by passing order_id. When the user asks broadly for \"orders\" or \"my orders\" without naming an asset class or order type, call get_equity_orders, get_option_orders, get_crypto_orders, and get_advanced_orders in parallel so OCO groups are not omitted.\n\nFiltering tips:\n- Prefer narrow queries: combine state, symbol, and/or created_at_gte for specific questions (e.g. \"my filled AAPL orders this week\") — the per-page cap is fixed.\n- created_at_gte: interpret relative times in the user's timezone, convert to UTC before sending.\n- symbol forces a symbol→instrument lookup; omit it if you don't need it.\n- To find agent-initiated orders, use agent_initiated=true: it returns every order an agent initiated, including ones the customer approved in the app, which placed_agent='agentic' alone would miss. It does not identify which agent, so describe results as agent-initiated orders rather than as this agent's own trades.",
+      "description": "Fetch equity orders for an account — list mode (newest first; open and closed, including fills, cancellations, rejections) or single-order mode by passing order_id. When the user asks broadly for \"orders\" or \"my orders\" without naming an asset class or order type, call get_equity_orders, get_option_orders, get_crypto_orders, and get_advanced_orders in parallel so OCO groups are not omitted.\n\nFiltering tips:\n- Prefer narrow queries: combine states, symbol, and/or created_at_gte for specific questions (e.g. \"my filled AAPL orders this week\"). A page holds at most 200 orders.\n- created_at_gte: interpret relative times in the user's timezone, convert to UTC before sending.\n- symbol forces a symbol→instrument lookup; omit it if you don't need it.\n- To find agent-initiated orders, use agent_initiated=true: it returns every order an agent initiated, including ones the customer approved in the app, which placed_agent='agentic' alone would miss. It does not identify which agent, so describe results as agent-initiated orders rather than as this agent's own trades.",
       "input_schema": {
         "type": "object",
         "properties": {
@@ -7751,13 +7751,23 @@
             "type": "string",
             "description": "Filter to a single order by UUID. The response shape is unchanged (orders[] with at most one entry); empty when the order does not belong to account_number."
           },
-          "state": {
-            "type": "string",
-            "description": "Filter by single state: new, queued, confirmed, unconfirmed, partially_filled, filled, cancelled, rejected, failed, voided."
+          "states": {
+            "type": [
+              "null",
+              "array"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Filter to orders in any of these states: new, locate_completed, queued, unconfirmed, confirmed, inactive, partially_filled, pending_cancelled, filled, rejected, cancelled, failed, voided, partially_filled_rest_cancelled."
           },
           "state_group": {
             "type": "string",
             "description": "Filter by state group: 'open' or 'closed'. 'open' covers orders that can still fill, including ones with a cancel request pending; 'closed' covers filled, cancelled, partially_filled_rest_cancelled, rejected, failed, and locate_failed orders."
+          },
+          "side": {
+            "type": "string",
+            "description": "Filter by side: 'buy', 'sell', or 'sell_short'."
           },
           "symbol": {
             "type": "string",
@@ -7785,6 +7795,10 @@
           "cursor": {
             "type": "string",
             "description": "Pagination cursor. Omit for the first page; for the next page, pass the prior response's next value back verbatim."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum number of orders per page, from 1 to 200. A larger value is treated as 200. Omit it to get 200."
           }
         },
         "required": [
@@ -8023,8 +8037,8 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "schema_digest": "sha256:41c614f3aaa7ad1de84b6739c9a22d5920adce66c124d611e1131cf121119e8d",
-      "metadata_digest": "sha256:f33d718fd21717c656ef028307b36139f4a6b0d54cadbd8e47035a9fd30ea71a"
+      "schema_digest": "sha256:2f9c0bbe26204a3691acf8be7bf63a3d68325df7e056e924ae7e9d520920af5a",
+      "metadata_digest": "sha256:7a90315528781d2f7a0176edcd234cb48bb04ff2f50356f8acbd912c8ee8e89a"
     },
     {
       "capability": "get_equity_positions",
@@ -16255,7 +16269,7 @@
                           "additionalProperties": false
                         }
                       },
-                      "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity, tax_lots and post_only. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
+                      "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity and tax_lots. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
                       "additionalProperties": false
                     },
                     "expires_at": {
@@ -16309,7 +16323,7 @@
       "annotations": {
         "readOnlyHint": true
       },
-      "schema_digest": "sha256:f503e6a1a4c1b3b9d420d147041ae27a943c67e0c4b25e8f5479f91fa8a8e35f",
+      "schema_digest": "sha256:f2ddae6eabf636edb4c45986f4dad785dc26110b65d5c227b0d6c3c822c59f4d",
       "metadata_digest": "sha256:feab1a6b67c80b9b0f6623c2f324535e896c63c05e1ed6c2eba092b8f7e69752"
     },
     {
@@ -18637,7 +18651,7 @@
                         "additionalProperties": false
                       }
                     },
-                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity, tax_lots and post_only. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
+                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity and tax_lots. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
                     "additionalProperties": false
                   },
                   "expires_at": {
@@ -18681,7 +18695,7 @@
         "additionalProperties": false
       },
       "annotations": {},
-      "schema_digest": "sha256:54ed34fc4106bf46cbcc2db1cac043b1337bdcc6bbe0a1df473c2f3970be468b",
+      "schema_digest": "sha256:2c6ca8f82d762dec75735803455187064b27ce29de30e48532747391fca48f66",
       "metadata_digest": "sha256:98843b65dec5c09d225c9215cf0d5ae8796b0c0205aeaa5b76100228cf60da35"
     },
     {
@@ -20969,7 +20983,7 @@
                         "additionalProperties": false
                       }
                     },
-                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity, tax_lots and post_only. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
+                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity and tax_lots. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
                     "additionalProperties": false
                   },
                   "expires_at": {
@@ -21013,7 +21027,7 @@
         "additionalProperties": false
       },
       "annotations": {},
-      "schema_digest": "sha256:f32d4c3f69a7c8b20e12a740be0888d95950c1cca7af494cb90b5b38be459642",
+      "schema_digest": "sha256:6a7a12e9ad74fcdd6736bfd8a39ace4f4132496f6bf617e1a39dfe7f38020f2c",
       "metadata_digest": "sha256:af730e858ffc5ff76c26c1c4b0d32d2878828bd9b8aef3c3bce4e8f9824ca7a9"
     },
     {
@@ -23024,7 +23038,7 @@
                         "additionalProperties": false
                       }
                     },
-                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity, tax_lots and post_only. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
+                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity and tax_lots. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
                     "additionalProperties": false
                   },
                   "expires_at": {
@@ -23068,7 +23082,7 @@
         "additionalProperties": false
       },
       "annotations": {},
-      "schema_digest": "sha256:1e124ed1bd206de8c7750fbac489cc035a51d4677670c12eed49e9714de8d9b9",
+      "schema_digest": "sha256:0d580c0fe396bc4a972b2b444623e5170541c8fd3855bc64baa30e3173cb889c",
       "metadata_digest": "sha256:15e2d9491621d5528d3c681360dc20a6f40b0557b746591164a9776c94e00964"
     },
     {
@@ -25146,7 +25160,7 @@
                         "additionalProperties": false
                       }
                     },
-                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity, tax_lots and post_only. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
+                    "description": "Set when the placed order differs from proposed_order. It has only what the placement reports. Option orders lack underlying_type, underlying_symbol, market_hours and settle_on_open. Crypto orders lack estimated_asset_quantity and tax_lots. Equity orders lack symbol, market_hours and tax_lots. Combo orders lack market_hours and strategy. Read those from proposed_order.",
                     "additionalProperties": false
                   },
                   "expires_at": {
@@ -25190,7 +25204,7 @@
         "additionalProperties": false
       },
       "annotations": {},
-      "schema_digest": "sha256:db42ca7b749bec4e3f941ba2be51252f39d407eadc534977dfb2ec6492883be8",
+      "schema_digest": "sha256:2512919c8c7699d670b5ccc274204bb4bf811ece6b8ed8885124f5f9fd337987",
       "metadata_digest": "sha256:c116901692613d291364c87a6c4581a7426b34287c81f7e11299d912b0a108d7"
     },
     {
@@ -29634,5 +29648,5 @@
       "metadata_digest": "sha256:559591ab9ba11fb1566fb88165d643e5445e3048d8b8bd638371c2c063776191"
     }
   ],
-  "full_manifest_digest": "sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4"
+  "full_manifest_digest": "sha256:909b7346e8b7a9c7837890d934fef798cb0e93a8552ce17d5554b0cc7434e3b0"
 }

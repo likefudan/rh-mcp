@@ -198,7 +198,8 @@ def test_an_allowed_read_gaining_an_order_argument_needs_review() -> None:
 def test_an_allowed_read_gaining_only_a_filter_is_shown_but_not_called_an_order() -> None:
     """`get_equity_orders` gained `side` on 2026-12-15, to filter its history."""
     candidate = candidate_from_active()
-    tool = next(t for t in candidate["tools"] if t["provider_tool_name"] == "get_equity_orders")
+    tool = next(t for t in candidate["tools"] if t["provider_tool_name"] == "get_option_orders")
+    assert "side" not in tool["input_schema"]["properties"]
     tool["input_schema"]["properties"]["side"] = {"type": "string"}
     (changed,) = diff_surface(candidate, MANIFEST).of("changed")
     assert not any(r.startswith("ALLOWED_GAINED_ORDER_ARGUMENTS") for r in changed.risk)

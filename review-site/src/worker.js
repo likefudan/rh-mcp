@@ -12,6 +12,10 @@
 //                                 research-live-check.yml on main.
 //     Access lets those three path prefixes through; the OIDC token is their
 //     only credential, and it must come from a GitHub-hosted runner.
+//   * /api/mac/live-orders...  — bearer LIVE_ORDER_TOKEN of ainvest on the Mac.
+//                                 Publishes a live-order request, reads the
+//                                 decision. Cannot approve; the Mac verifies
+//                                 the passkey signature itself.
 //   * Approving, changing permissions, starting a research check, asking for
 //     a release — Access *and* a WebAuthn signature by a registered passkey
 //     over the exact payload.
@@ -39,6 +43,9 @@ import {
   changelogSection,
   projectVersion,
   validateReleaseRequest,
+  LIVE_ORDER_FORMAT,
+  liveOrderSigned,
+  validateLiveOrderRequest,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
@@ -582,6 +589,98 @@ export async function fetchReleaseState(env) {
   };
 }
 
+// ---------------------------------------------------------------- live orders
+//
+// ainvest's v1 live path: the Mac publishes a request, the owner signs approve
+// or reject here with a passkey, the Mac fetches the decision and verifies it
+// against the request it kept. This site only relays; it never places orders.
+
+const MAX_LIVE_REQUEST = 64 * 1024;
+
+async function handleLiveOrderPublish(request, env) {
+  let body;
+  try {
+    body = await readJson(request, MAX_LIVE_REQUEST);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const order = body?.request;
+  const problems = validateLiveOrderRequest(order, { rpId: env.RP_ID, origin: env.ORIGIN });
+  if (problems.length) return json({ error: "the request is not acceptable", problems }, 422);
+  const id = order.request_id;
+  if (await getJson(env, `live-orders/${id}/status.json`)) return fail(409, "this request id was already used");
+  await putJson(env, `live-orders/${id}/request.json`, order);
+  await putJson(env, `live-orders/${id}/status.json`, {
+    state: "pending",
+    symbol: order.order.symbol,
+    side: order.order.side,
+    quantity: order.order.quantity,
+    limit_price: order.order.limit_price,
+    maximum_notional: order.order.maximum_notional,
+    expires_at: order.expires_at,
+    published_at: new Date().toISOString(),
+  });
+  return json({ id }, 201);
+}
+
+async function handleLiveOrderList(env) {
+  const listed = await env.REVIEWS.list({ prefix: "live-orders/", delimiter: "/" });
+  const orders = [];
+  for (const prefix of listed.delimitedPrefixes || []) {
+    const id = prefix.split("/")[1];
+    const status = await getJson(env, `live-orders/${id}/status.json`);
+    if (status) orders.push({ id, ...status, expired: status.state === "pending" && Date.parse(status.expires_at) <= Date.now() });
+  }
+  orders.sort((a, b) => String(b.published_at).localeCompare(String(a.published_at)));
+  return json({ orders });
+}
+
+async function handleLiveOrderDecide(request, env, id, reviewer, deps) {
+  const status = await getJson(env, `live-orders/${id}/status.json`);
+  const order = await getJson(env, `live-orders/${id}/request.json`);
+  if (!status || !order) return fail(404, "no such order");
+  if (status.state !== "pending") return fail(409, "this order was already decided");
+  let body;
+  try {
+    body = await readJson(request, MAX_APPROVAL);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const decision = body?.decision;
+  if (decision !== "approve" && decision !== "reject") return fail(422, "decision must be approve or reject");
+  if (decision === "approve" && Date.parse(order.expires_at) <= Date.now()) {
+    return fail(409, "this order has expired");
+  }
+  let passkey;
+  try {
+    passkey = await verifyAssertion(liveOrderSigned(order, decision), body.assertion, registry(env));
+  } catch (error) {
+    return fail(403, `signature rejected: ${error.message}`);
+  }
+  const a = body.assertion;
+  const decidedAt = new Date().toISOString();
+  await putJson(env, `live-orders/${id}/decision.json`, {
+    format: LIVE_ORDER_FORMAT,
+    request_id: id,
+    decision,
+    request: order,
+    assertion: {
+      credential_id: a.credential_id,
+      authenticator_data: a.authenticator_data,
+      client_data_json: a.client_data_json,
+      signature: a.signature,
+    },
+  });
+  await putJson(env, `live-orders/${id}/status.json`, {
+    ...status,
+    state: decision === "approve" ? "approved" : "rejected",
+    decided_at: decidedAt,
+    decided_by: passkey.name,
+    access_email: reviewer,
+  });
+  return json({ id, decision });
+}
+
 export async function handle(
   request, env, deps = { fetchCerts, dispatch: dispatchWorkflow, fetchManifest, fetchReleaseState },
 ) {
@@ -632,6 +731,19 @@ export async function handle(
     return value ? json(value) : fail(404, "not found");
   }
 
+  // ainvest on the Mac, with its own bearer token. Access must let /api/mac
+  // through; the token can publish a request and read a decision, nothing else.
+  const mac = path.match(/^\/api\/mac\/live-orders(?:\/([0-9a-f]{16})\/decision)?$/);
+  if (mac) {
+    if (!bearer(request, env.LIVE_ORDER_TOKEN)) return fail(401, "unauthorized");
+    if (!mac[1] && method === "POST") return handleLiveOrderPublish(request, env);
+    if (mac[1] && method === "GET") {
+      const value = await getJson(env, `live-orders/${mac[1]}/decision.json`);
+      return value ? json(value) : fail(404, "no decision yet");
+    }
+    return fail(405, "method not allowed");
+  }
+
   // Everything else is the reviewer's, behind Access. A state-changing request
   // must also come from this origin, so another site cannot ride the cookie.
   if (method !== "GET" && request.headers.get("Origin") !== env.ORIGIN) {
@@ -675,6 +787,17 @@ export async function handle(
   if (method === "POST" && path === "/api/releases") return handleReleaseRequest(request, env, reviewer, deps);
   const release = path.match(/^\/api\/releases\/([0-9a-f]{16})\/dispatch$/);
   if (release && method === "POST") return dispatchRelease(env, release[1], deps);
+  if (method === "GET" && path === "/api/live-orders") return handleLiveOrderList(env);
+  const live = path.match(/^\/api\/live-orders\/([0-9a-f]{16})(?:\/(decide))?$/);
+  if (live) {
+    const [, id, action] = live;
+    if (method === "GET" && !action) {
+      const order = await getJson(env, `live-orders/${id}/request.json`);
+      const status = await getJson(env, `live-orders/${id}/status.json`);
+      return order ? json({ id, status, request: order }) : fail(404, "no such order");
+    }
+    if (method === "POST" && action === "decide") return handleLiveOrderDecide(request, env, id, reviewer, deps);
+  }
   if (method === "GET" && path === "/api/gateway") {
     try {
       return json(gatewaySummary(await deps.fetchManifest(env)));

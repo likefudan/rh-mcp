@@ -83,3 +83,13 @@ test("recommendations deny every new tool and pass the decision checks as they s
   };
   assert.deepEqual(validateDecisions(b, signed), []);
 });
+
+test("live-order challenge matches ainvest's Python byte for byte (golden vector)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const golden = JSON.parse(readFileSync(new URL("./live-order-golden.json", import.meta.url), "utf8"));
+  const { challengeFor, liveOrderSigned, validateLiveOrderRequest } = await import("../src/lib.js");
+  const hex = Buffer.from(await challengeFor(liveOrderSigned(golden.request, golden.decision))).toString("hex");
+  assert.equal(hex, golden.challenge_sha256_hex);
+  const now = Date.parse(golden.request.issued_at) + 60_000;
+  assert.deepEqual(validateLiveOrderRequest(golden.request, { rpId: "trading.llmat.dev", origin: "https://trading.llmat.dev", now }), []);
+});

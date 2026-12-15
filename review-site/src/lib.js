@@ -489,3 +489,69 @@ export function recommendReview(bundle) {
   }
   return { added, changed_allowed: changed };
 }
+
+// ---------------------------------------------------------------------------
+// ainvest live orders (v1: the owner signs each order with a passkey)
+//
+// The Mac (ainvest) creates the request, publishes it here, and later fetches
+// the decision. It verifies the assertion itself against its own copy of the
+// request and its own passkey registry, so nothing here is authoritative:
+// these checks only refuse junk early and keep the page honest.
+
+export const LIVE_ORDER_FORMAT = "ainvest-live-order-approval/1";
+export const LIVE_ORDER_ID = /^[0-9a-f]{16}$/;
+const LIVE_NONCE = /^[0-9a-f]{64}$/;
+const LIVE_DECIMAL = /^(0|[1-9][0-9]{0,11})(\.[0-9]{1,8})?$/;
+const LIVE_TIME = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?Z$/;
+const LIVE_MAX_WINDOW_MS = 6 * 60 * 60 * 1000;
+const LIVE_ORDER_FIELDS = [
+  "symbol", "instrument_id", "side", "quantity", "order_type", "limit_price", "maximum_notional",
+  "currency", "time_in_force", "strategy", "strategy_version", "proposal_expires_at",
+];
+
+// The exact object whose canonical JSON hash is the WebAuthn challenge.
+// Mirrors `signed_payload` in ainvest's approval/passkey.py.
+// Self-contained (the page gets a copy of its source): keep the literal.
+export function liveOrderSigned(request, decision) {
+  return { format: "ainvest-live-order-approval/1", request, decision };
+}
+
+export function validateLiveOrderRequest(request, { rpId, origin, now = Date.now() }) {
+  const problems = [];
+  const need = (ok, message) => ok || problems.push(message);
+  if (!request || typeof request !== "object" || Array.isArray(request)) return ["request must be an object"];
+  need(request.kind === "live_order", "kind must be live_order");
+  need(LIVE_ORDER_ID.test(request.request_id ?? ""), "request_id must be 16 hex characters");
+  need(LIVE_NONCE.test(request.nonce ?? ""), "nonce must be 64 hex characters");
+  need(/^sha256:[0-9a-f]{64}$/.test(request.order_hash ?? ""), "order_hash must be sha256:<hex>");
+  need(typeof request.proposal_id === "string" && request.proposal_id.length <= 160, "proposal_id is required");
+  need(request.approval_method === "webauthn" && request.approval_scope === "live", "only webauthn+live requests");
+  need(request.rp_id === rpId && request.origin === origin, "request was made for a different site");
+  const issued = LIVE_TIME.test(request.issued_at ?? "") ? Date.parse(request.issued_at) : NaN;
+  const expires = LIVE_TIME.test(request.expires_at ?? "") ? Date.parse(request.expires_at) : NaN;
+  need(Number.isFinite(issued) && Number.isFinite(expires), "issued_at and expires_at must be UTC timestamps");
+  if (Number.isFinite(issued) && Number.isFinite(expires)) {
+    need(expires > issued && expires - issued <= LIVE_MAX_WINDOW_MS, "approval window must be 0-6 hours");
+    need(expires > now, "request has already expired");
+    need(issued <= now + 5 * 60 * 1000, "request is issued in the future");
+  }
+  const order = request.order;
+  if (!order || typeof order !== "object" || Array.isArray(order)) {
+    problems.push("order must be an object");
+  } else {
+    need(JSON.stringify(Object.keys(order).sort()) === JSON.stringify([...LIVE_ORDER_FIELDS].sort()), "order has unexpected fields");
+    for (const key of LIVE_ORDER_FIELDS) need(typeof order[key] === "string" && order[key].length <= 128, `order.${key} must be a string`);
+    need(order.side === "BUY" || order.side === "SELL", "order.side must be BUY or SELL");
+    need(order.order_type === "LIMIT" && order.time_in_force === "DAY", "only DAY LIMIT orders");
+    for (const key of ["quantity", "limit_price", "maximum_notional"]) need(LIVE_DECIMAL.test(order[key] ?? ""), `order.${key} must be a decimal string`);
+  }
+  const context = request.context ?? {};
+  need(context && typeof context === "object" && !Array.isArray(context), "context must be an object");
+  if (context && typeof context === "object") {
+    for (const [k, v] of Object.entries(context)) need(typeof v === "string" && v.length <= 2000 && /^[a-z_]{1,40}$/.test(k), `context.${k} is not short text`);
+  }
+  const allowed = new Set(["kind", "request_id", "nonce", "proposal_id", "order_hash", "approval_method", "approval_scope", "rp_id", "origin", "issued_at", "expires_at", "order", "context"]);
+  need(Object.keys(request).every((k) => allowed.has(k)), "request has unexpected fields");
+  try { canonicalJson(request); } catch (error) { problems.push(error.message); }
+  return problems;
+}

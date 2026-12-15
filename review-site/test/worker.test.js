@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { handle } from "../src/worker.js";
+import { liveOrderSigned, verifyAssertion } from "../src/lib.js";
 import { ORIGIN, RP_ID, bundle, goodSigned, makePasskey, sign } from "./helpers.js";
 
 const ID = "0123456789abcdef";
@@ -389,4 +390,107 @@ test("a passkey-signed release request dispatches release-tag.yml once, for the 
   assert.equal((await post(second, await sign(passkey, second))).status, 202);
   deps.dispatch = async () => ({ ok: true });
   assert.equal((await handle(req("/api/releases/8899aabbccddeeff/dispatch", { method: "POST", headers: h }), env, deps)).status, 200);
+});
+
+// ---------------------------------------------------------------- live orders
+
+function liveRequest(id = "a1b2c3d4e5f60718", { expiresInMs = 30 * 60 * 1000 } = {}) {
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString().replace(/Z$/, "000Z").replace(/\.(\d{3})000Z$/, ".$1000Z");
+  return {
+    kind: "live_order",
+    request_id: id,
+    nonce: "ab".repeat(32),
+    proposal_id: "ordp_01HZYLIVE00001",
+    order_hash: "sha256:" + "d".repeat(64),
+    approval_method: "webauthn",
+    approval_scope: "live",
+    rp_id: RP_ID,
+    origin: ORIGIN,
+    issued_at: iso(now - 1000),
+    expires_at: iso(now + expiresInMs),
+    order: {
+      symbol: "AAPL", instrument_id: "rh_inst_aapl_xnas", side: "BUY", quantity: "1",
+      order_type: "LIMIT", limit_price: "214.5", maximum_notional: "214.5", currency: "USD",
+      time_in_force: "DAY", strategy: "sma_crossover", strategy_version: "1.2.0",
+      proposal_expires_at: iso(now + 60 * 60 * 1000),
+    },
+    context: { research: "SMA 20 crossed above SMA 50" },
+  };
+}
+
+test("live orders: the Mac publishes, the owner signs, the Mac reads the decision", async () => {
+  const { env, deps, passkey } = await setup();
+  env.LIVE_ORDER_TOKEN = "live-secret";
+  const access = await signedAccessToken();
+  deps.fetchCerts = async () => access.certs;
+  const owner = { "Cf-Access-Jwt-Assertion": access.token, Origin: ORIGIN };
+  const mac = { Authorization: "Bearer live-secret" };
+  const order = liveRequest();
+  const id = order.request_id;
+
+  assert.equal((await handle(req("/api/mac/live-orders", { method: "POST", body: { request: order } }), env, deps)).status, 401);
+  assert.equal((await handle(req("/api/mac/live-orders", { method: "POST", headers: { Authorization: "Bearer nope" }, body: { request: order } }), env, deps)).status, 401);
+  const published = await handle(req("/api/mac/live-orders", { method: "POST", headers: mac, body: { request: order } }), env, deps);
+  assert.equal(published.status, 201);
+  assert.equal((await handle(req("/api/mac/live-orders", { method: "POST", headers: mac, body: { request: order } }), env, deps)).status, 409, "an id is used once");
+  assert.equal((await handle(req(`/api/mac/live-orders/${id}/decision`, { headers: mac }), env, deps)).status, 404, "no decision yet");
+
+  // The Mac token cannot read the owner's pages or decide.
+  assert.equal((await handle(req("/api/live-orders", { headers: mac }), env, deps)).status, 403);
+  assert.equal((await handle(req(`/api/live-orders/${id}/decide`, { method: "POST", headers: { ...mac, Origin: ORIGIN }, body: { decision: "approve" } }), env, deps)).status, 403);
+
+  const list = await (await handle(req("/api/live-orders", { headers: owner }), env, deps)).json();
+  assert.equal(list.orders[0].id, id);
+  assert.equal(list.orders[0].state, "pending");
+  const page = await (await handle(req(`/api/live-orders/${id}`, { headers: owner }), env, deps)).json();
+  assert.deepEqual(page.request, order);
+
+  const decide = (body) => handle(req(`/api/live-orders/${id}/decide`, { method: "POST", headers: owner, body }), env, deps);
+  // A signature over a different decision, or over a changed order, is refused.
+  assert.equal((await decide({ decision: "approve", assertion: await sign(passkey, liveOrderSigned(order, "reject")) })).status, 403);
+  const changed = { ...order, order: { ...order.order, quantity: "100" } };
+  assert.equal((await decide({ decision: "approve", assertion: await sign(passkey, liveOrderSigned(changed, "approve")) })).status, 403);
+  assert.equal((await decide({ decision: "approve", assertion: await sign(passkey, liveOrderSigned(order, "approve"), { flags: 0x01 }) })).status, 403, "user verification required");
+  assert.equal((await decide({ decision: "maybe" })).status, 422);
+
+  const ok = await decide({ decision: "approve", assertion: await sign(passkey, liveOrderSigned(order, "approve")) });
+  assert.equal(ok.status, 200);
+  assert.equal((await decide({ decision: "reject", assertion: await sign(passkey, liveOrderSigned(order, "reject")) })).status, 409, "decided once");
+
+  const decision = await (await handle(req(`/api/mac/live-orders/${id}/decision`, { headers: mac }), env, deps)).json();
+  assert.equal(decision.format, "ainvest-live-order-approval/1");
+  assert.equal(decision.decision, "approve");
+  assert.deepEqual(decision.request, order);
+  // The stored assertion verifies against exactly the request the Mac issued.
+  assert.equal((await verifyAssertion(liveOrderSigned(order, "approve"), decision.assertion, { rp_id: RP_ID, origin: ORIGIN, passkeys: [passkey.entry] })).name, passkey.entry.name);
+});
+
+test("live orders: malformed or expired requests are refused, and expired orders cannot be approved", async () => {
+  const { env, deps, passkey } = await setup();
+  env.LIVE_ORDER_TOKEN = "live-secret";
+  const mac = { Authorization: "Bearer live-secret" };
+  const publish = (request) => handle(req("/api/mac/live-orders", { method: "POST", headers: mac, body: { request } }), env, deps);
+  const bad = [
+    { ...liveRequest(), approval_scope: "paper" },
+    { ...liveRequest(), rp_id: "evil.example" },
+    { ...liveRequest(), order: { ...liveRequest().order, order_type: "MARKET" } },
+    { ...liveRequest(), order: { ...liveRequest().order, quantity: 1 } },
+    { ...liveRequest(), extra: "x" },
+    liveRequest("a1b2c3d4e5f60718", { expiresInMs: -1000 }),
+    liveRequest("a1b2c3d4e5f60718", { expiresInMs: 7 * 60 * 60 * 1000 }),
+  ];
+  for (const request of bad) assert.equal((await publish(request)).status, 422, JSON.stringify(request).slice(0, 80));
+
+  const order = liveRequest("0f0f0f0f0f0f0f0f");
+  assert.equal((await publish(order)).status, 201);
+  // Simulate the clock passing the expiry.
+  const stored = JSON.parse(env.REVIEWS.objects.get(`live-orders/${order.request_id}/request.json`));
+  stored.expires_at = "2000-01-01T00:00:00.000000Z";
+  env.REVIEWS.objects.set(`live-orders/${order.request_id}/request.json`, JSON.stringify(stored));
+  const access = await signedAccessToken();
+  deps.fetchCerts = async () => access.certs;
+  const owner = { "Cf-Access-Jwt-Assertion": access.token, Origin: ORIGIN };
+  const r = await handle(req(`/api/live-orders/${order.request_id}/decide`, { method: "POST", headers: owner, body: { decision: "approve", assertion: await sign(passkey, liveOrderSigned(stored, "approve")) } }), env, deps);
+  assert.equal(r.status, 409);
 });

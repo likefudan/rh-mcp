@@ -3,7 +3,7 @@
 //
 // APP_JS is shipped as a string: keep it free of backticks, dollar-brace and
 // backslashes so the template literal below stays a plain copy.
-import { b64urlDecode, b64urlEncode, canonicalJson, challengeFor, recommendReview, sha256 } from "./lib.js";
+import { b64urlDecode, b64urlEncode, canonicalJson, challengeFor, liveOrderSigned, recommendReview, sha256 } from "./lib.js";
 
 export const INDEX_HTML = `<!doctype html>
 <html lang="zh">
@@ -114,7 +114,7 @@ export const INDEX_HTML = `<!doctype html>
 </body>
 </html>`;
 
-const shared = [canonicalJson, b64urlEncode, b64urlDecode, sha256, challengeFor, recommendReview]
+const shared = [canonicalJson, b64urlEncode, b64urlDecode, sha256, challengeFor, recommendReview, liveOrderSigned]
   .map((fn) => fn.toString())
   .join("\n\n");
 
@@ -222,6 +222,7 @@ function renderNav() {
     link("#/history", "☰", "审核记录", null, r === "#/history"),
     link("#/release", "⬆", "发布", null, r === "#/release"),
     el("div", { class: "group" }, "ainvest"),
+    link("#/orders", "$", "实盘订单审批", c && c.orders ? c.orders : null, r.startsWith("#/order")),
     link("#/research", "✦", "研究检查", null, r === "#/research"),
     el("div", { class: "group" }, "账户"),
     link("#/settings", "⚙", "设置与 passkey", null, r === "#/settings"),
@@ -930,6 +931,78 @@ async function showRelease() {
       : el("div", { class: "card empty" }, "还没有从这里发布过。"));
 }
 
+// ---------------------------------------------------------------- live orders
+
+const ORDER_STATE = { pending: "等你批准", approved: "已批准", rejected: "已拒绝" };
+const SIDE_LABEL = { BUY: "买入", SELL: "卖出" };
+
+function orderTime(iso) { return String(iso || "").replace("T", " ").slice(0, 16) + " UTC"; }
+
+async function showOrders() {
+  const seq = routeSeq;
+  const list = await api("/api/live-orders");
+  renderFor(seq,
+    el("h1", {}, "实盘订单审批"),
+    el("p", { class: "sub-title" }, "ainvest 在 Mac 上生成的实盘订单，每一单都要你用 passkey 批准才会提交。你的签名只覆盖页面上这一单的内容和编号；Mac 会自己核对签名、订单哈希和有效期，并在提交前重新做一遍风控。拒绝或过期，这一单作废。"),
+    list.orders.length
+      ? list.orders.map((o) => el("a", { href: "#/order/" + o.id, class: "card", style: "display:block;color:inherit;text-decoration:none" },
+        el("div", { class: "row" },
+          el("strong", {}, (SIDE_LABEL[o.side] || o.side) + " " + o.symbol),
+          el("span", {}, o.quantity + " 股 · 限价 " + o.limit_price + " · 最多 " + o.maximum_notional),
+          el("span", { style: "margin-left:auto" }, o.expired ? "已过期" : (ORDER_STATE[o.state] || o.state))),
+        el("div", { class: "muted" }, "提交于 " + orderTime(o.published_at) + " · 有效至 " + orderTime(o.expires_at))))
+      : el("div", { class: "card empty" }, "还没有实盘订单。"));
+}
+
+async function showOrder(id) {
+  const seq = routeSeq;
+  const [config, data] = await Promise.all([api("/api/config"), api("/api/live-orders/" + id)]);
+  const r = data.request;
+  const o = r.order;
+  const status = data.status || {};
+  const expired = Date.parse(r.expires_at) <= Date.now();
+  const msg = el("div", { class: "message" });
+  async function decide(decision, button) {
+    button.disabled = true;
+    msg.replaceChildren(el("div", { class: "muted" }, "请用 passkey 确认…"));
+    try {
+      const assertion = await signWithPasskey(liveOrderSigned(r, decision), config);
+      await api("/api/live-orders/" + id + "/decide", { method: "POST", body: JSON.stringify({ decision, assertion }) });
+      msg.replaceChildren(el("div", { class: "callout info" }, decision === "approve"
+        ? "已批准。Mac 下一次检查时会核对签名、重新跑风控，通过才提交。"
+        : "已拒绝，这一单不会提交。"));
+      setTimeout(() => { if (seq === routeSeq) showOrder(id); }, 1500);
+    } catch (error) {
+      button.disabled = false;
+      msg.replaceChildren(el("div", { class: "callout" }, "没有保存：" + error.message));
+    }
+  }
+  const approve = el("button", { class: "primary" }, "用 passkey 批准这一单");
+  approve.addEventListener("click", () => decide("approve", approve));
+  const reject = el("button", {}, "用 passkey 拒绝");
+  reject.addEventListener("click", () => decide("reject", reject));
+  const rows = [
+    ["方向", SIDE_LABEL[o.side] || o.side], ["股票", o.symbol + "（" + o.instrument_id + "）"],
+    ["数量", o.quantity], ["类型", o.order_type + " · " + o.time_in_force], ["限价", o.limit_price + " " + o.currency],
+    ["最多花费", o.maximum_notional + " " + o.currency], ["策略", o.strategy + " " + o.strategy_version],
+    ["审批有效至", orderTime(r.expires_at)], ["提案编号", r.proposal_id], ["订单哈希", r.order_hash],
+  ];
+  renderFor(seq,
+    el("p", {}, el("a", { href: "#/orders" }, "← 实盘订单")),
+    el("h1", {}, (SIDE_LABEL[o.side] || o.side) + " " + o.symbol + " · " + o.quantity + " 股"),
+    el("div", { class: "callout" }, "这是实盘订单：批准后会在真实账户提交当日限价单。"),
+    el("div", { class: "card" }, el("table", {}, el("tbody", {}, rows.map(([k, v]) => el("tr", {}, el("th", {}, k), el("td", {}, v)))))),
+    Object.keys(r.context || {}).length
+      ? el("div", { class: "card" }, el("h2", {}, "依据"), Object.entries(r.context).map(([k, v]) => el("p", {}, el("strong", {}, k + "："), v)))
+      : null,
+    status.state !== "pending"
+      ? el("div", { class: "callout info" }, (ORDER_STATE[status.state] || status.state) + (status.decided_at ? "，" + orderTime(status.decided_at) + "，" + (status.decided_by || "") : ""))
+      : expired
+        ? el("div", { class: "callout" }, "已过期，不能再批准。")
+        : el("div", { class: "row", style: "margin-top:12px" }, approve, reject),
+    msg);
+}
+
 // ---------------------------------------------------------------- router
 
 async function route() {
@@ -950,6 +1023,8 @@ async function route() {
     else if (currentRoute === "#/settings") await showSettings();
     else if (currentRoute === "#/research") await showResearch();
     else if (currentRoute === "#/release") await showRelease();
+    else if (currentRoute === "#/orders") await showOrders();
+    else if (parts[1] === "order" && /^[0-9a-f]{16}$/.test(parts[2] || "")) await showOrder(parts[2]);
     else await showOverview();
   } catch (error) {
     app.replaceChildren(el("div", { class: "callout" }, "出错了：" + error.message));
@@ -959,10 +1034,11 @@ async function route() {
 
 async function loadCounts() {
   try {
-    const [g, { reviews }] = await Promise.all([gateway(), api("/api/reviews")]);
+    const [g, { reviews }, { orders }] = await Promise.all([gateway(), api("/api/reviews"), api("/api/live-orders")]);
     const c = g.counts;
     navCounts = { total: c.total, read: c.read, write: c.write, denied: c.denied - c.locked, locked: c.locked,
-      pending: reviews.filter((r) => r.state === "pending").length };
+      pending: reviews.filter((r) => r.state === "pending").length,
+      orders: orders.filter((o) => o.state === "pending" && !o.expired).length };
     renderNav();
   } catch {}
 }

@@ -12,8 +12,9 @@
 //                                 research-live-check.yml on main.
 //     Access lets those three path prefixes through; the OIDC token is their
 //     only credential, and it must come from a GitHub-hosted runner.
-//   * Approving, changing permissions, starting a research check — Access
-//     *and* a WebAuthn signature by a registered passkey over the exact payload.
+//   * Approving, changing permissions, starting a research check, asking for
+//     a release — Access *and* a WebAuthn signature by a registered passkey
+//     over the exact payload.
 // The site never edits the manifest. It stores the signed approval and asks
 // GitHub Actions to verify it again against the public keys in the repository.
 
@@ -34,6 +35,10 @@ import {
   RESEARCH_WORKFLOW,
   validateResearchRequest,
   validateResearchResult,
+  RELEASE_WORKFLOW,
+  changelogSection,
+  projectVersion,
+  validateReleaseRequest,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
@@ -402,6 +407,100 @@ async function handleResearchResult(request, env, id) {
   return json({ ok: true }, 201);
 }
 
+// --- releases ---------------------------------------------------------------
+// A release is an annotated tag on a commit of main. The owner signs the
+// version and the commit; release-tag.yml fetches that request, verifies the
+// signature against the keys in the repository, checks the commit is on main
+// and declares that version, and only then creates the tag. What this Worker
+// checks first is a courtesy to the owner, not the control.
+
+async function handleReleaseState(env, deps) {
+  try {
+    return json(await deps.fetchReleaseState(env));
+  } catch (error) {
+    console.warn(`release state unavailable: ${error.message}`);
+    return fail(502, "could not read the repository state from GitHub");
+  }
+}
+
+async function handleReleaseRequest(request, env, reviewer, deps) {
+  let body;
+  try {
+    body = await readJson(request, MAX_APPROVAL);
+  } catch {
+    return fail(400, "body must be JSON within the size limit");
+  }
+  const signed = body?.signed;
+  const problems = validateReleaseRequest(signed, env.GITHUB_REPO);
+  if (problems.length) return json({ error: "the request is not acceptable", problems }, 422);
+  const id = signed.request_id;
+  if (await getJson(env, `releases/${id}/status.json`)) return fail(409, "this request id was already used");
+  let state;
+  try {
+    state = await deps.fetchReleaseState(env);
+  } catch {
+    return fail(502, "could not read the repository state from GitHub");
+  }
+  if (state.commit !== signed.commit || state.version !== signed.version) {
+    return fail(409, "main moved since the page loaded; reload and sign again");
+  }
+  if (state.tag_exists) return fail(409, `v${signed.version} is already released`);
+  let passkey;
+  try {
+    passkey = await verifyAssertion(signed, body.assertion, registry(env));
+  } catch (error) {
+    return fail(403, `signature rejected: ${error.message}`);
+  }
+  const a = body.assertion;
+  await putJson(env, `releases/${id}/approval.json`, {
+    format: APPROVAL_FORMAT,
+    signed,
+    assertion: {
+      credential_id: a.credential_id,
+      authenticator_data: a.authenticator_data,
+      client_data_json: a.client_data_json,
+      signature: a.signature,
+    },
+  });
+  await putJson(env, `releases/${id}/status.json`, {
+    state: "approved",
+    version: signed.version,
+    commit: signed.commit,
+    approved_at: new Date().toISOString(),
+    approved_by: passkey.name,
+    access_email: reviewer,
+  });
+  return dispatchRelease(env, id, deps);
+}
+
+async function dispatchRelease(env, id, deps) {
+  const status = await getJson(env, `releases/${id}/status.json`);
+  if (!status) return fail(404, "no such release request");
+  // One signature asks for one tag. Only a dispatch GitHub refused is retried;
+  // a second run could do nothing anyway, because a tag is never replaced.
+  if (status.dispatched_at) return fail(409, "this release was already started");
+  const result = await deps.dispatch(env, id, RELEASE_WORKFLOW, { request_id: id });
+  const { dispatch_error: _previous, ...rest } = status;
+  await putJson(env, `releases/${id}/status.json`, result.ok
+    ? { ...rest, state: "dispatched", dispatched_at: new Date().toISOString() }
+    : { ...rest, dispatch_error: result.error });
+  return result.ok
+    ? json({ ok: true, dispatched: true, id })
+    : json({ ok: true, dispatched: false, id, error: result.error }, 202);
+}
+
+async function handleReleaseList(env) {
+  const listed = await env.REVIEWS.list({ prefix: "releases/", delimiter: "/" });
+  const releases = [];
+  for (const prefix of listed.delimitedPrefixes || []) {
+    const id = prefix.split("/")[1];
+    const status = await getJson(env, `releases/${id}/status.json`);
+    if (status) releases.push({ id, ...status });
+  }
+  releases.sort((a, b) => String(b.approved_at).localeCompare(String(a.approved_at)));
+  return json({ releases });
+}
+
 export async function dispatchWorkflow(
   env, id, workflow = "manifest-review-apply.yml", inputs = { review_id: id }, repository = env.GITHUB_REPO,
 ) {
@@ -439,7 +538,53 @@ export async function fetchManifest(env) {
   return response.json();
 }
 
-export async function handle(request, env, deps = { fetchCerts, dispatch: dispatchWorkflow, fetchManifest }) {
+// What a release would tag: the head of main, the version it declares, its
+// changelog section, and whether that version already has a tag. Everything
+// here is public; the dispatch token is sent only to get GitHub's signed-in
+// rate limit.
+export async function fetchReleaseState(env) {
+  const headers = {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "rh-mcp-review-site",
+    "X-GitHub-Api-Version": "2022-11-28",
+    ...(env.GITHUB_DISPATCH_TOKEN ? { Authorization: `Bearer ${env.GITHUB_DISPATCH_TOKEN}` } : {}),
+  };
+  const api = `https://api.github.com/repos/${env.GITHUB_REPO}`;
+  // The token is scoped for dispatching; if GitHub will not read with it, ask
+  // again as anyone, since nothing read here is private.
+  const { Authorization: _token, ...anonymous } = headers;
+  const get = async (url) => {
+    const response = await fetch(url, { headers });
+    return response.status === 401 || response.status === 403 ? fetch(url, { headers: anonymous }) : response;
+  };
+  const head = await get(`${api}/commits/main`);
+  if (!head.ok) throw new Error(`GitHub answered ${head.status} for main`);
+  const commit = await head.json();
+  const raw = async (file) => {
+    const response = await fetch(`https://raw.githubusercontent.com/${env.GITHUB_REPO}/${commit.sha}/${file}`);
+    if (!response.ok) throw new Error(`GitHub answered ${response.status} for ${file}`);
+    return response.text();
+  };
+  const version = projectVersion(await raw("pyproject.toml"));
+  if (!version) throw new Error("main declares no version");
+  const tag = await get(`${api}/git/ref/tags/v${version}`);
+  if (tag.status !== 200 && tag.status !== 404) throw new Error(`GitHub answered ${tag.status} for the tag`);
+  const latest = await get(`${api}/releases/latest`);
+  return {
+    repo: env.GITHUB_REPO,
+    commit: commit.sha,
+    commit_message: String(commit.commit?.message || "").split("\n")[0].slice(0, 200),
+    committed_at: commit.commit?.committer?.date || null,
+    version,
+    tag_exists: tag.status === 200,
+    latest_release: latest.ok ? (await latest.json()).tag_name : null,
+    notes: changelogSection(await raw("CHANGELOG.md"), version),
+  };
+}
+
+export async function handle(
+  request, env, deps = { fetchCerts, dispatch: dispatchWorkflow, fetchManifest, fetchReleaseState },
+) {
   const url = new URL(request.url);
   const path = url.pathname;
   const method = request.method;
@@ -461,6 +606,13 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
       return fail(401, "unauthorized");
     }
     const value = await getJson(env, `changes/${ciChange[1]}/approval.json`);
+    return value ? json(value) : fail(404, "not found");
+  }
+
+  const ciRelease = path.match(/^\/api\/ci\/releases\/([0-9a-f]{16})\/approval$/);
+  if (ciRelease && method === "GET") {
+    if (!(await githubJob(request, env, deps, RELEASE_WORKFLOW))) return fail(401, "unauthorized");
+    const value = await getJson(env, `releases/${ciRelease[1]}/approval.json`);
     return value ? json(value) : fail(404, "not found");
   }
 
@@ -518,6 +670,11 @@ export async function handle(request, env, deps = { fetchCerts, dispatch: dispat
   if (method === "POST" && path === "/api/research/runs") return handleResearchStart(request, env, reviewer, deps);
   const research = path.match(/^\/api\/research\/runs\/([0-9a-f]{16})\/dispatch$/);
   if (research && method === "POST") return dispatchResearch(env, research[1], deps);
+  if (method === "GET" && path === "/api/release") return handleReleaseState(env, deps);
+  if (method === "GET" && path === "/api/releases") return handleReleaseList(env);
+  if (method === "POST" && path === "/api/releases") return handleReleaseRequest(request, env, reviewer, deps);
+  const release = path.match(/^\/api\/releases\/([0-9a-f]{16})\/dispatch$/);
+  if (release && method === "POST") return dispatchRelease(env, release[1], deps);
   if (method === "GET" && path === "/api/gateway") {
     try {
       return json(gatewaySummary(await deps.fetchManifest(env)));

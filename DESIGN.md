@@ -563,6 +563,15 @@ read against the real system rather than the manual one.
   close an allowed one) is signed the same way. Since 2026-12-12, by the
   owner's decision, such a signed change is approved by the workflow, merged
   and released without a further click on GitHub.
+- *A release that is not a mechanical manifest refresh* (a code change, a
+  web review) is an annotated tag `vX.Y.Z` on a commit of `main`. The owner
+  can push it by hand, or, since 2026-12-15, ask for it on the review site:
+  the page shows the head of `main` and the version it declares, and the
+  owner signs that pair with a passkey. `release-tag.yml` verifies the
+  signature (`scripts/release_approval.py`), and that the commit is on
+  `main`, declares that version, has a changelog section for it and is newer
+  than every release, before the release App creates the tag. A tag is never
+  moved or replaced.
 - Independently of the manifest, `rh_mcp.trading_floor` refuses order-shaped
   tool names and order-ticket argument names in the session and when a
   manifest is loaded. A manifest that allowed a trading tool would not load.
@@ -582,7 +591,10 @@ read against the real system rather than the manual one.
    storage bucket or Cloudflare account can withhold, replay or misdescribe a
    review, but cannot produce a signed decision, because the signature is
    checked again in GitHub Actions against keys committed in this
-   repository.
+   repository. Since 2026-12-15 a signature can also cut a release, but only
+   of a commit that is already on `main` at the version that commit declares:
+   the passkey decides *when* merged code is released, never *what* is on
+   `main`.
 3. **The Mac's checkout is trusted with the credential.** Whatever is in that
    checkout runs beside a token that can trade. It changes only when the
    owner pulls.

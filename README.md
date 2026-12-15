@@ -326,6 +326,13 @@ bump before the separate Release App creates an annotated tag. The tag workflow 
 tests, attests, publishes and downloads the GitHub release assets to verify
 their checksums. Existing tags and releases are never moved or overwritten.
 
+Any other release (a code change, a web review) is cut by the owner: either by
+pushing an annotated `vX.Y.Z` tag on a commit of `main`, or on the review
+site's "发布" page, which signs the version and the head commit of `main` with
+a passkey. `.github/workflows/release-tag.yml` verifies that signature
+(`scripts/release_approval.py`), and that the commit is on `main` and declares
+that unreleased version, before the Release App creates the tag.
+
 ### One residual risk, and it is a requirement on you
 
 A caller that imports underscore-prefixed internals by name can still assemble

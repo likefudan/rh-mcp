@@ -327,3 +327,66 @@ test("the page script runs the shared helpers without a bundler's __name helper"
   const { APP_JS } = await import("../src/ui.js");
   assert.ok(APP_JS.startsWith("var __name = (fn) => fn;"));
 });
+
+test("a passkey-signed release request dispatches release-tag.yml once, for the head of main only", async () => {
+  const { env, deps, passkey } = await setup();
+  env.GITHUB_REPO = "likefudan/rh-mcp";
+  const calls = [];
+  deps.dispatch = async (_env, id, workflow, inputs, repo) => { calls.push({ id, workflow, inputs, repo }); return { ok: true }; };
+  const state = { repo: "likefudan/rh-mcp", commit: "a".repeat(40), version: "0.6.0", tag_exists: false, notes: "## [0.6.0]" };
+  deps.fetchReleaseState = async () => state;
+  const access = await signedAccessToken();
+  const reviewerCerts = async () => access.certs;
+  deps.fetchCerts = reviewerCerts;
+  const h = { "Cf-Access-Jwt-Assertion": access.token, Origin: ORIGIN };
+  const RQ = "0011223344556677";
+  const signed = { kind: "release", repo: "likefudan/rh-mcp", request_id: RQ, version: "0.6.0", commit: "a".repeat(40), issued_at: new Date().toISOString() };
+  const post = async (s, assertion) => handle(req("/api/releases", { method: "POST", headers: h, body: { signed: s, assertion } }), env, deps);
+
+  assert.deepEqual(await (await handle(req("/api/release", { headers: h }), env, deps)).json(), state);
+  const old = { ...signed, issued_at: new Date(Date.now() - 20 * 60 * 1000).toISOString() };
+  assert.equal((await post(old, await sign(passkey, old))).status, 422, "stale requests are refused");
+  for (const bad of [{ ...signed, repo: "likefudan/ainvest" }, { ...signed, version: "v0.6.0" }, { ...signed, commit: "main" }, { ...signed, force: true }]) {
+    assert.equal((await post(bad, await sign(passkey, bad))).status, 422);
+  }
+  const moved = { ...signed, commit: "b".repeat(40) };
+  assert.equal((await post(moved, await sign(passkey, moved))).status, 409, "only the head of main is offered");
+  const other = { ...signed, version: "9.9.9" };
+  assert.equal((await post(other, await sign(passkey, other))).status, 409, "the version is the one main declares");
+  assert.equal((await post(signed, await sign(passkey, other))).status, 403, "signature must cover the request");
+  assert.equal(calls.length, 0);
+
+  state.tag_exists = true;
+  assert.equal((await post(signed, await sign(passkey, signed))).status, 409, "a released version is not released again");
+  state.tag_exists = false;
+
+  const ok = await post(signed, await sign(passkey, signed));
+  assert.equal(ok.status, 200);
+  assert.deepEqual(calls, [{ id: RQ, workflow: "release-tag.yml", inputs: { request_id: RQ }, repo: undefined }]);
+  assert.equal((await post(signed, await sign(passkey, signed))).status, 409, "an id is used once");
+  assert.equal((await handle(req(`/api/releases/${RQ}/dispatch`, { method: "POST", headers: h }), env, deps)).status, 409, "one signature starts one run");
+  const list = await (await handle(req("/api/releases", { headers: h }), env, deps)).json();
+  assert.equal(list.releases[0].version, "0.6.0");
+  assert.equal(list.releases[0].state, "dispatched");
+
+  // Only release-tag.yml on main, on a GitHub-hosted runner, may read the request.
+  const ref = "likefudan/rh-mcp/.github/workflows/release-tag.yml@refs/heads/main";
+  const as = async (claims) => { const t = await githubOidcToken({ job_workflow_ref: ref, runner_environment: "github-hosted", ...claims }); deps.fetchCerts = async () => t.certs; return { Authorization: `Bearer ${t.token}` }; };
+  assert.equal((await handle(req(`/api/ci/releases/${RQ}/approval`), env, deps)).status, 401);
+  assert.equal((await handle(req(`/api/ci/releases/${RQ}/approval`, { headers: { Authorization: "Bearer ci-secret" } }), env, deps)).status, 401, "no shared token opens it");
+  assert.equal((await handle(req(`/api/ci/releases/${RQ}/approval`, { headers: await as({ job_workflow_ref: "likefudan/rh-mcp/.github/workflows/manifest-review-apply.yml@refs/heads/main" }) }), env, deps)).status, 401);
+  assert.equal((await handle(req(`/api/ci/releases/${RQ}/approval`, { headers: await as({ job_workflow_ref: ref.replace("main", "feature") }) }), env, deps)).status, 401);
+  const approval = await handle(req(`/api/ci/releases/${RQ}/approval`, { headers: await as({}) }), env, deps);
+  assert.equal(approval.status, 200);
+  const body = await approval.json();
+  assert.equal(body.format, "rh-mcp-review-approval/1");
+  assert.deepEqual(body.signed, signed);
+
+  // A dispatch GitHub refused can be retried without signing again.
+  deps.fetchCerts = reviewerCerts;
+  deps.dispatch = async () => ({ ok: false, error: "GitHub answered 500" });
+  const second = { ...signed, request_id: "8899aabbccddeeff" };
+  assert.equal((await post(second, await sign(passkey, second))).status, 202);
+  deps.dispatch = async () => ({ ok: true });
+  assert.equal((await handle(req("/api/releases/8899aabbccddeeff/dispatch", { method: "POST", headers: h }), env, deps)).status, 200);
+});

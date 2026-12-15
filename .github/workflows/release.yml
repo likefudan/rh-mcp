@@ -25,10 +25,11 @@
 # this question and v0.1.0 could not answer it.
 #
 # What this does not do: publish to PyPI. GitHub release publication is now the
-# mechanical continuation of an immutable tag, but the tag itself is created
-# only by auto-release.yml after the manifest PR has a current owner approval.
-# The human decision remains the PR review; this workflow rebuilds and proves
-# the exact approved source before it publishes any asset.
+# mechanical continuation of an immutable tag. The tag is created by
+# auto-release.yml after a manifest PR has a current owner approval, by
+# release-tag.yml after the owner signs a release request with a passkey, or
+# by the owner directly. The human decision is made there; this workflow
+# rebuilds and proves the exact tagged source before it publishes any asset.
 
 name: Release
 

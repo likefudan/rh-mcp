@@ -1,0 +1,122 @@
+name: Tag a passkey-signed release
+run-name: Tag signed release request ${{ inputs.request_id }}
+
+# Dispatched by the review site (`review-site/`, "发布") after the owner signs
+# "release this commit of main as this version" with a passkey. It replaces
+# pushing the annotated tag by hand from the owner's own machine; nothing else
+# about a release changes. `release.yml` still builds, tests, attests and
+# publishes from the tag.
+#
+# Nothing here trusts the site. The request is fetched, and
+# `scripts/release_approval.py` checks the signature against the public keys
+# committed in `.github/reviewer-passkeys.json` on main, then that the signed
+# commit is on main, declares the signed version, has a changelog section for
+# it, and that the version is new. Only then is the tag-writing App key used.
+#
+# The owner decided this on 2026-12-15. What it changes in the trust model:
+# the passkey can now cut a release of what is already on main. It cannot put
+# anything on main, and it cannot move or replace a tag.
+on:
+  workflow_dispatch:
+    inputs:
+      request_id:
+        description: 16-hex release request id
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manifest-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    # A run started on any other ref uses that ref's copy of this file and of
+    # the verifier. The environment below refuses such a run the key; this
+    # refuses it everything else.
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # The Release App key lives in this environment, which only `main` may use.
+    environment: manifest-automation
+    permissions:
+      contents: read
+      id-token: write  # proves to the review site which workflow is asking
+    steps:
+      - name: Refuse a malformed request id
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          [[ "$REQUEST_ID" =~ ^[0-9a-f]{16}$ ]] || { echo "bad request id"; exit 1; }
+
+      # The verifier and the passkey list come from main as it is now. The
+      # signed commit is only ever read as data (`git show`), never run.
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          enable-cache: false
+
+      - run: uv sync --frozen
+
+      - name: Fetch the signed release request
+        env:
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          origin=$(printf '%s' "$SITE_URL" | sed -E 's#^(https://[^/]+).*#\1#')
+          token=$(curl --fail --silent --show-error --max-time 30 \
+            -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$origin" '$a|@uri')" | jq -r .value)
+          echo "::add-mask::$token"
+          mkdir -p "$RUNNER_TEMP/release"
+          curl --fail --silent --show-error --proto '=https' --max-time 30 \
+            -H "Authorization: Bearer $token" \
+            -o "$RUNNER_TEMP/release/approval.json" \
+            "$SITE_URL/api/ci/releases/$REQUEST_ID/approval"
+
+      - name: Verify the passkey signature, the commit and the version
+        id: verify
+        env:
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          uv run python scripts/release_approval.py verify \
+            --approval "$RUNNER_TEMP/release/approval.json" \
+            --repo "$GITHUB_REPOSITORY" --main HEAD
+          signed_id=$(jq -r .signed.request_id "$RUNNER_TEMP/release/approval.json")
+          test "$signed_id" = "$REQUEST_ID" || { echo "the stored request has a different id"; exit 1; }
+
+      - name: Mint the separate tag-writing token
+        id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.RH_MCP_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RH_MCP_RELEASE_APP_PRIVATE_KEY }}
+
+      - name: Create one annotated tag without a replacement path
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+          APP_SLUG: ${{ steps.app.outputs.app-slug }}
+          VERSION: ${{ steps.verify.outputs.version }}
+          COMMIT: ${{ steps.verify.outputs.commit }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          tag="v$VERSION"
+          if git ls-remote --exit-code origin "refs/tags/$tag" >/dev/null 2>&1; then
+            echo "refusing to move or replace existing tag $tag"
+            exit 1
+          fi
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git"
+          git tag -a "$tag" -m "Release $tag after passkey-signed release request $REQUEST_ID" "$COMMIT"
+          git push origin "refs/tags/$tag"
+          echo "Tagged $tag at $COMMIT; release.yml takes it from here." >> "$GITHUB_STEP_SUMMARY"

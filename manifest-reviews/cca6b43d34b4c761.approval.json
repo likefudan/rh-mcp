@@ -1,0 +1,24 @@
+{
+  "assertion": {
+    "authenticator_data": "sjuaO72Ai_uzgPFjjPF3PFp8hYYTQ4hGbhoFjDRtsAMdAAAAAA",
+    "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWE1wRndadlE0eXo2SjNQTERxeGZLaExlYWhQamdiSmZTMDBHMUJrMmRNayIsIm9yaWdpbiI6Imh0dHBzOi8vdHJhZGluZy5sbG1hdC5kZXYiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+    "credential_id": "i4jgUfsfTMgTld3ilCrEUfpkCVk",
+    "signature": "MEUCIDXW95LRWqDgArh5DE4oDoa91x22pQ28asOEw0R3FqT5AiEAhN5JyayBjoFkul1bckYkhWomJI3x2SCWl4acOSrd-a4"
+  },
+  "format": "rh-mcp-review-approval/1",
+  "signed": {
+    "base_manifest_digest": "sha256:0a3391bd8140a6b33a595488a57bca017a5c5a5aea26d53f0aa17a249bb0bbd4",
+    "candidate_sha256": "36aeaf02e428ef84e35d0f9f19ebe7a25e64000c6d7902b316364d903c5fd604",
+    "decisions": {
+      "added": {},
+      "changed_allowed": {
+        "get_equity_orders": {
+          "action": "keep",
+          "rationale": "The provider added order-shaped arguments or dropped the read-only hint on an allowed tool. Denied until re-reviewed."
+        }
+      },
+      "removed": []
+    },
+    "review_id": "cca6b43d34b4c761"
+  }
+}

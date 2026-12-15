@@ -434,7 +434,7 @@ test("only the listed workflows may push an alert, once per link", async () => {
   assert.equal((await notify(await use(follow), { ...good, url: "https://github.com/likefudan/rh-mcp/pull/1" })).status, 400, "only links into its own repository");
   assert.equal((await notify(await use(follow), { ...good, url: "https://evil.example/likefudan/ainvest/pull/1" })).status, 400);
   assert.equal((await notify(await use(follow), { ...good, text: "line\nbreak" })).status, 400);
-  assert.equal((await notify(await use(follow), { ...good, text: "bidi ‮" })).status, 400);
+  assert.equal((await notify(await use(follow), { ...good, text: "bidi \u202e" })).status, 400);
   assert.equal((await notify(await use(follow), { ...good, kind: "approved" })).status, 400);
   assert.equal((await notify(await use(follow), { ...good, extra: 1 })).status, 400);
   assert.equal(sent.length, 0);

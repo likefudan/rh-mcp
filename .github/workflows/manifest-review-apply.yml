@@ -105,3 +105,28 @@ jobs:
           gh pr create --base main --head "$branch" \
             --title "Apply web review $REVIEW_ID: Robinhood tool decisions" \
             --body-file "manifest-reviews/$REVIEW_ID.md"
+
+  # Push one line to the owner's Telegram through the review site when any
+  # job above failed. The site checks this workflow's OIDC token; the alert
+  # can only link to this run. A failed alert never changes the run's result.
+  alert:
+    needs: [apply]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Tell the owner on Telegram
+        env:
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          TEXT: 网页审查签名后生成 PR 失败了，变更没生效
+        run: |
+          origin="${SITE_URL%/}"
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$origin" '$a|@uri')" | jq -r .value)
+          jq -n --arg url "$RUN_URL" --arg text "$TEXT" '{kind: "failed", url: $url, text: $text}' \
+            | curl -sS -A "rh-mcp-actions" -X POST "$origin/api/ci/notify" \
+                -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data-binary @- \
+            || echo "alert not delivered"

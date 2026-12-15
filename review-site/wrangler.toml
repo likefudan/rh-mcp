@@ -23,4 +23,5 @@ GITHUB_REPO = "likefudan/rh-mcp"
 #   REVIEWER_PASSKEYS  = contents of .github/reviewer-passkeys.json
 # Secrets (wrangler secret put):
 #   GITHUB_DISPATCH_TOKEN (required)
+#   TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID (optional owner alerts)
 #   UPLOAD_TOKEN, CI_TOKEN (optional; GitHub OIDC is used instead)

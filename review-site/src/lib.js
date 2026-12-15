@@ -217,7 +217,7 @@ export const GITHUB_REPOSITORY_IDS = {
   "likefudan/ainvest": "1310896837",
 };
 
-export async function verifyGithubOidc(token, { audience, repository, workflow, fetchCerts }) {
+export async function verifyGithubOidc(token, { audience, repository, workflow, fetchCerts, events = ["workflow_dispatch"] }) {
   if (!token) throw new Error("no GitHub token");
   const [h, p, s] = token.split(".");
   if (!h || !p || !s) throw new Error("malformed GitHub token");
@@ -242,7 +242,7 @@ export async function verifyGithubOidc(token, { audience, repository, workflow, 
     throw new Error("GitHub token is for a repository with another id");
   }
   if (payload.ref !== "refs/heads/main") throw new Error("GitHub token is not from main");
-  if (payload.event_name !== "workflow_dispatch") throw new Error("GitHub token is not from a dispatched run");
+  if (!events.includes(payload.event_name)) throw new Error("GitHub token is from an event this route does not take");
   const expected = `${repository}/.github/workflows/${workflow}@refs/heads/main`;
   if (payload.job_workflow_ref !== expected) throw new Error("GitHub token is from another workflow");
   // No workflow that talks to this site runs on a self-hosted runner, and the
@@ -488,4 +488,63 @@ export function recommendReview(bundle) {
       };
   }
   return { added, changed_allowed: changed };
+}
+
+// ---------------------------------------------------------------------------
+// Telegram alerts. A push tells the owner that something waits for them or
+// went wrong; it never approves anything, and nothing reads a reply.
+
+// The workflows that may ask the site to send an alert, per repository. Each
+// proves itself with its own OIDC token from main on a GitHub-hosted runner.
+export const NOTIFY_SOURCES = {
+  "likefudan/rh-mcp": ["manifest-refresh.yml", "manifest-review-apply.yml", "manifest-permission-apply.yml", "release-tag.yml"],
+  "likefudan/ainvest": ["follow-rh-mcp.yml"],
+};
+// The follow runs hourly on a schedule; the rest are dispatched.
+export const NOTIFY_EVENTS = ["workflow_dispatch", "schedule"];
+export const NOTIFY_KINDS = { failed: "出错了", waiting: "等你处理" };
+const NOTIFY_TEXT_LIMIT = 300;
+// Controls, format characters (bidi overrides included) and line separators.
+const UNSAFE_TEXT = /[\p{Cc}\p{Cf}\u2028\u2029]/u;
+
+// The repository and workflow a GitHub token claims, read before it is
+// verified only to pick which (repository, workflow) to verify it against.
+export function claimedWorkflow(token) {
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(b64urlDecode(String(token).split(".")[1] || "")));
+    const repository = String(payload.repository || "");
+    const prefix = `${repository}/.github/workflows/`;
+    const ref = String(payload.job_workflow_ref || "");
+    if (!ref.startsWith(prefix)) return null;
+    const workflow = ref.slice(prefix.length).split("@")[0];
+    return (NOTIFY_SOURCES[repository] || []).includes(workflow) ? { repository, workflow } : null;
+  } catch {
+    return null;
+  }
+}
+
+// The alert a workflow may send: a fixed kind, a link into its own repository
+// (a run or a pull request), and one short plain line.
+export function validateNotify(body, repository) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) throw new Error("body must be an object");
+  const extra = Object.keys(body).filter((k) => !["kind", "url", "text"].includes(k));
+  if (extra.length) throw new Error(`unknown fields: ${extra.join(", ")}`);
+  if (!Object.hasOwn(NOTIFY_KINDS, body.kind)) throw new Error("unknown kind");
+  const escaped = repository.replace(/[.]/g, "\\.");
+  const link = new RegExp(`^https://github\\.com/${escaped}/(?:actions/runs/[0-9]+(?:/attempts/[0-9]+)?|pull/[0-9]+)$`);
+  if (typeof body.url !== "string" || !link.test(body.url)) throw new Error("url must be a run or pull request of this repository");
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text || text.length > NOTIFY_TEXT_LIMIT || UNSAFE_TEXT.test(text)) {
+    throw new Error(`text must be one plain line of at most ${NOTIFY_TEXT_LIMIT} characters`);
+  }
+  return { kind: body.kind, url: body.url, text };
+}
+
+export function notifyMessage({ repository, workflow, kind, url, text }) {
+  return `${repository.split("/")[1]} · ${workflow.replace(/[.]yml$/, "")} ${NOTIFY_KINDS[kind]}\n${text}\n${url}`;
+}
+
+export function reviewMessage(id, status, origin) {
+  const parts = [`新增 ${status.added}`, `移除 ${status.removed}`, `需要你看 ${status.needs_review}`];
+  return `Robinhood 工具有变化，等你审查签名\n${parts.join("，")}\n${origin}/#/review/${id}`;
 }

@@ -390,3 +390,66 @@ test("a passkey-signed release request dispatches release-tag.yml once, for the 
   deps.dispatch = async () => ({ ok: true });
   assert.equal((await handle(req("/api/releases/8899aabbccddeeff/dispatch", { method: "POST", headers: h }), env, deps)).status, 200);
 });
+
+test("a new review alerts the owner once; a retried upload stays quiet", async () => {
+  const { env, deps } = await setup();
+  const sent = [];
+  deps.telegram = async (_env, text) => { sent.push(text); return { ok: true }; };
+  const up = () => handle(req("/api/upload", { method: "POST", headers: { Authorization: "Bearer upload-secret" }, body: { review_id: ID, bundle: bundle(), candidate: { candidate: true } } }), env, deps);
+  assert.equal((await up()).status, 201);
+  assert.equal((await up()).status, 201);
+  assert.equal(sent.length, 1);
+  assert.match(sent[0], /等你审查签名/);
+  assert.ok(sent[0].endsWith(`https://trading.llmat.dev/#/review/${ID}`));
+});
+
+test("a failed Telegram send never fails the upload", async () => {
+  const { env, deps } = await setup();
+  deps.telegram = async () => ({ ok: false, error: "Telegram answered 500" });
+  const res = await handle(req("/api/upload", { method: "POST", headers: { Authorization: "Bearer upload-secret" }, body: { review_id: ID, bundle: bundle(), candidate: { candidate: true } } }), env, deps);
+  assert.equal(res.status, 201);
+});
+
+test("only the listed workflows may push an alert, once per link", async () => {
+  const { env, deps } = await setup();
+  env.GITHUB_REPO = "likefudan/rh-mcp";
+  const sent = [];
+  deps.telegram = async (_env, text) => { sent.push(text); return { ok: true }; };
+  const use = async (claims) => { const t = await githubOidcToken(claims); deps.fetchCerts = async () => t.certs; return t.token; };
+  const follow = {
+    repository: "likefudan/ainvest",
+    event_name: "schedule",
+    job_workflow_ref: "likefudan/ainvest/.github/workflows/follow-rh-mcp.yml@refs/heads/main",
+  };
+  const pr = "https://github.com/likefudan/ainvest/pull/226";
+  const notify = (token, body) => handle(req("/api/ci/notify", { method: "POST", headers: { Authorization: `Bearer ${token}` }, body }), env, deps);
+  const good = { kind: "waiting", url: pr, text: "Follow rh-mcp v0.6.0 waits for your merge" };
+
+  assert.equal((await notify("nope", good)).status, 401);
+  assert.equal((await notify(await use({ ...follow, job_workflow_ref: "likefudan/ainvest/.github/workflows/ci.yml@refs/heads/main" }), good)).status, 401, "not a listed workflow");
+  assert.equal((await notify(await use({ ...follow, ref: "refs/heads/feature" }), good)).status, 401, "must be main");
+  assert.equal((await notify(await use({ ...follow, event_name: "pull_request" }), good)).status, 401, "not from a pull request run");
+  assert.equal((await notify(await use({ ...follow, runner_environment: "self-hosted" }), good)).status, 401);
+  assert.equal((await notify(await use({ ...follow, repository_id: "1316938915" }), good)).status, 401, "ids must match the repository");
+  assert.equal((await notify(await use(follow), { ...good, url: "https://github.com/likefudan/rh-mcp/pull/1" })).status, 400, "only links into its own repository");
+  assert.equal((await notify(await use(follow), { ...good, url: "https://evil.example/likefudan/ainvest/pull/1" })).status, 400);
+  assert.equal((await notify(await use(follow), { ...good, text: "line\nbreak" })).status, 400);
+  assert.equal((await notify(await use(follow), { ...good, text: "bidi ‮" })).status, 400);
+  assert.equal((await notify(await use(follow), { ...good, kind: "approved" })).status, 400);
+  assert.equal((await notify(await use(follow), { ...good, extra: 1 })).status, 400);
+  assert.equal(sent.length, 0);
+
+  const ok = await notify(await use(follow), good);
+  assert.equal(ok.status, 200);
+  assert.equal((await ok.json()).sent, true);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0], `ainvest · follow-rh-mcp 等你处理\nFollow rh-mcp v0.6.0 waits for your merge\n${pr}`);
+  const again = await notify(await use(follow), good);
+  assert.equal((await again.json()).duplicate, true);
+  assert.equal(sent.length, 1);
+
+  const run = "https://github.com/likefudan/rh-mcp/actions/runs/123/attempts/2";
+  const refresh = await notify(await use({}), { kind: "failed", url: run, text: "manifest refresh failed" });
+  assert.equal(refresh.status, 200, "manifest-refresh, dispatched on main, may alert");
+  assert.equal(sent.length, 2);
+});

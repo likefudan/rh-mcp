@@ -10,6 +10,10 @@
 //                                 workflow on main. Read-only.
 //   * /api/research-runs/...    — GitHub OIDC token of ainvest's
 //                                 research-live-check.yml on main.
+//   * POST /api/ci/notify       — GitHub OIDC token of one of the workflows in
+//                                 NOTIFY_SOURCES. Can only push one short
+//                                 alert line with a link to its own run or PR
+//                                 to the owner's Telegram chat.
 //     Access lets those three path prefixes through; the OIDC token is their
 //     only credential, and it must come from a GitHub-hosted runner.
 //   * Approving, changing permissions, starting a research check, asking for
@@ -39,9 +43,16 @@ import {
   changelogSection,
   projectVersion,
   validateReleaseRequest,
+  NOTIFY_EVENTS,
+  claimedWorkflow,
+  notifyMessage,
+  reviewMessage,
+  sha256,
+  validateNotify,
 } from "./lib.js";
 
 const MAX_UPLOAD = 8 * 1024 * 1024;
+const MAX_NOTIFY = 4 * 1024;
 const MAX_APPROVAL = 256 * 1024;
 // Room for every case report (ResearchPacket JSON); stored privately in R2, behind Access.
 const MAX_RESEARCH_RESULT = 1024 * 1024;
@@ -167,14 +178,71 @@ async function handleUpload(request, env, deps) {
   if (status && status.state !== "pending") return fail(409, "this review was already decided");
   await putJson(env, `reviews/${id}/bundle.json`, body.bundle);
   await putJson(env, `reviews/${id}/candidate.json`, body.candidate);
-  await putJson(env, `reviews/${id}/status.json`, {
+  const fresh = {
     state: "pending",
     uploaded_at: new Date().toISOString(),
     added: body.bundle.added.length,
     removed: body.bundle.removed.length,
     needs_review: body.bundle.changed.filter((c) => c.needs_review).length,
-  });
+  };
+  await putJson(env, `reviews/${id}/status.json`, fresh);
+  // Only the first upload of a review alerts; a retried upload stays quiet.
+  if (!status) await alertOwner(env, deps, reviewMessage(id, fresh, env.ORIGIN));
   return json({ ok: true }, 201);
+}
+
+// Push one plain-text line to the owner's Telegram chat. Without the two
+// secrets the site sends nothing; a failed send is logged and never fails the
+// request that caused it.
+export async function sendTelegram(env, text) {
+  if (!env.TELEGRAM_BOT_TOKEN || !env.TELEGRAM_CHAT_ID) return { ok: false, error: "not configured" };
+  try {
+    const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text, disable_web_page_preview: true }),
+      signal: AbortSignal.timeout(8000),
+    });
+    return response.ok ? { ok: true } : { ok: false, error: `Telegram answered ${response.status}` };
+  } catch (error) {
+    return { ok: false, error: error.name === "TimeoutError" ? "Telegram timed out" : "Telegram unreachable" };
+  }
+}
+
+async function alertOwner(env, deps, text) {
+  const result = await (deps.telegram || sendTelegram)(env, text);
+  if (!result.ok) console.warn(`alert not sent: ${result.error}`);
+  return result;
+}
+
+async function handleNotify(request, env, deps) {
+  const header = request.headers.get("Authorization") || "";
+  const claimed = header.startsWith("Bearer ") ? claimedWorkflow(header.slice(7)) : null;
+  if (!claimed) return fail(401, "unauthorized");
+  try {
+    await verifyGithubOidc(header.slice(7), {
+      audience: env.ORIGIN,
+      repository: claimed.repository,
+      workflow: claimed.workflow,
+      events: NOTIFY_EVENTS,
+      fetchCerts: deps.fetchCerts,
+    });
+  } catch {
+    return fail(401, "unauthorized");
+  }
+  let alert;
+  try {
+    alert = validateNotify(await readJson(request, MAX_NOTIFY), claimed.repository);
+  } catch (error) {
+    return fail(400, error.message === "too large" ? "body too large" : error.message);
+  }
+  // One alert per (kind, link): a re-run job does not page the owner twice.
+  const digest = await sha256(new TextEncoder().encode(`${alert.kind} ${alert.url}`));
+  const key = `notify/${Array.from(digest.slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("")}.json`;
+  if (await getJson(env, key)) return json({ ok: true, sent: false, duplicate: true });
+  const result = await alertOwner(env, deps, notifyMessage({ ...claimed, ...alert }));
+  if (result.ok) await putJson(env, key, { ...claimed, ...alert, sent_at: new Date().toISOString() });
+  return result.ok ? json({ ok: true, sent: true }) : json({ ok: false, sent: false, error: result.error }, 502);
 }
 
 async function handleList(env) {
@@ -590,6 +658,7 @@ export async function handle(
   const method = request.method;
 
   if (method === "POST" && path === "/api/upload") return handleUpload(request, env, deps);
+  if (method === "POST" && path === "/api/ci/notify") return handleNotify(request, env, deps);
 
   const ci = path.match(/^\/api\/ci\/reviews\/([0-9a-f]{16})\/(approval|candidate)$/);
   if (ci && method === "GET") {

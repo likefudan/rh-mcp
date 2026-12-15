@@ -70,6 +70,15 @@ Apps and Policies (account) and Workers Routes + DNS (zone `llmat.dev`).
      only, permission **Actions: read and write**, nothing else. Paste it in
      the dashboard: Workers & Pages → `rh-mcp-review` → Settings → Variables
      and Secrets → Add → Secret.
+   - `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` (optional) — the owner's alert
+     bot and private chat (ainvest `deploy/macos/telegram-setup.sh` finds the
+     chat id). With both set the site pushes one line to that chat when a
+     tool change waits for review, and when a workflow in `NOTIFY_SOURCES`
+     posts to `POST /api/ci/notify` (failed runs; an ainvest follow PR that
+     waits for the owner). That route sits under `/api/ci`, which Access
+     already lets through, and takes only that workflow's OIDC token, one
+     short plain line, and a link to its own run or PR. Without them nothing
+     is sent. Telegram never approves anything.
 
    No shared upload or CI token is needed: both GitHub jobs prove themselves
    with a GitHub Actions OIDC token whose audience is this site, and the Worker

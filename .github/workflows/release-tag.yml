@@ -120,3 +120,28 @@ jobs:
           git tag -a "$tag" -m "Release $tag after passkey-signed release request $REQUEST_ID" "$COMMIT"
           git push origin "refs/tags/$tag"
           echo "Tagged $tag at $COMMIT; release.yml takes it from here." >> "$GITHUB_STEP_SUMMARY"
+
+  # Push one line to the owner's Telegram through the review site when any
+  # job above failed. The site checks this workflow's OIDC token; the alert
+  # can only link to this run. A failed alert never changes the run's result.
+  alert:
+    needs: [tag]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Tell the owner on Telegram
+        env:
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          TEXT: 网站签名发布时打标签失败了，没有发布新版本
+        run: |
+          origin="${SITE_URL%/}"
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$origin" '$a|@uri')" | jq -r .value)
+          jq -n --arg url "$RUN_URL" --arg text "$TEXT" '{kind: "failed", url: $url, text: $text}' \
+            | curl -sS -A "rh-mcp-actions" -X POST "$origin/api/ci/notify" \
+                -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data-binary @- \
+            || echo "alert not delivered"

@@ -5,8 +5,17 @@ run-name: Apply web review ${{ inputs.review_id }}
 # decision with a passkey. Nothing here trusts the site: the approval and the
 # candidate are fetched, the signature is verified against the public keys
 # committed in `.github/reviewer-passkeys.json`, and `tool_review.py` rules
-# run again before a manifest is written. The result is an ordinary PR; branch
-# protection still requires the owner's approval to merge it.
+# run again before a manifest is written. `--reseal` then updates everything a
+# release pins (test digest and tables, README/DESIGN markers, CHANGELOG,
+# patch version), so the PR needs no hand-made follow-up commit and, once
+# merged, `auto-release.yml` tags and publishes it.
+#
+# As for permission changes (owner decision 2026-12-12), the passkey signature
+# is the approval: when the signature verified and the release files resealed
+# cleanly, this job approves the PR as github-actions and turns on auto-merge.
+# Re-pinning refuses anything it cannot derive from the signed decisions
+# (removed tools, a capability or mutation flag that moved, a disposition the
+# owner did not sign); then the PR waits for the owner as before.
 on:
   workflow_dispatch:
     inputs:
@@ -33,6 +42,7 @@ jobs:
     permissions:
       contents: read
       id-token: write  # proves to the review site which workflow is asking
+      pull-requests: write  # the passkey signature stands in for the GitHub approval
     steps:
       - name: Refuse a malformed review id
         env:
@@ -51,6 +61,7 @@ jobs:
         with:
           token: ${{ steps.app.outputs.token }}
           persist-credentials: true
+          fetch-depth: 0  # the changelog compares against the last release tag
 
       - uses: astral-sh/setup-uv@v7
         with:
@@ -82,15 +93,20 @@ jobs:
           --candidate "$RUNNER_TEMP/review/candidate.json"
           --approval "$RUNNER_TEMP/review/approval.json"
           --record-dir manifest-reviews
+          --reseal
 
-      - name: Open the manifest PR for the owner's approval
+      - name: Open the manifest PR
+        id: pr
         env:
           GH_TOKEN: ${{ steps.app.outputs.token }}
           APP_SLUG: ${{ steps.app.outputs.app-slug }}
           REVIEW_ID: ${{ inputs.review_id }}
         run: |
-          branch="automation/web-review-$REVIEW_ID"
-          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1; then
+          # automation/manifest-* is what auto-release.yml releases. The old
+          # name is checked too, so a review applied before is not applied twice.
+          branch="automation/manifest-web-review-$REVIEW_ID"
+          if git ls-remote --exit-code origin "refs/heads/$branch" >/dev/null 2>&1 \
+            || git ls-remote --exit-code origin "refs/heads/automation/web-review-$REVIEW_ID" >/dev/null 2>&1; then
             echo "A branch already records this review."
             exit 0
           fi
@@ -98,10 +114,53 @@ jobs:
           git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
           git switch -c "$branch"
           git add src/rh_mcp/manifests/read-manifest.json "manifest-reviews/$REVIEW_ID.md" \
-            "manifest-reviews/$REVIEW_ID.approval.json"
+            "manifest-reviews/$REVIEW_ID.approval.json" \
+            CHANGELOG.md DESIGN.md README.md pyproject.toml tests/test_manifest.py uv.lock
           git diff --cached --check
           git commit -m "Apply passkey-signed web review $REVIEW_ID"
           git push origin "HEAD:refs/heads/$branch"
           gh pr create --base main --head "$branch" \
             --title "Apply web review $REVIEW_ID: Robinhood tool decisions" \
             --body-file "manifest-reviews/$REVIEW_ID.md"
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Approve and auto-merge (the passkey signature is the approval)
+        if: ${{ steps.pr.outputs.branch != '' }}
+        env:
+          APPROVER_TOKEN: ${{ github.token }}
+          BOT_TOKEN: ${{ steps.app.outputs.token }}
+          REVIEW_ID: ${{ inputs.review_id }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
+        run: |
+          if grep -q "Not re-pinned automatically" "manifest-reviews/$REVIEW_ID.md"; then
+            echo "::warning::release files were not resealed; leaving the PR for the owner"
+            exit 0
+          fi
+          GH_TOKEN="$APPROVER_TOKEN" gh pr review "$BRANCH" --approve \
+            --body "Passkey signature on web review $REVIEW_ID verified against .github/reviewer-passkeys.json on main; release files resealed. Merging when required checks pass."
+          GH_TOKEN="$BOT_TOKEN" gh pr merge "$BRANCH" --auto --squash
+
+  # Push one line to the owner's Telegram through the review site when any
+  # job above failed. The site checks this workflow's OIDC token; the alert
+  # can only link to this run. A failed alert never changes the run's result.
+  alert:
+    needs: [apply]
+    if: ${{ failure() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      id-token: write
+    steps:
+      - name: Tell the owner on Telegram
+        env:
+          SITE_URL: ${{ vars.RH_MCP_REVIEW_SITE_URL || 'https://trading.llmat.dev' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+          TEXT: 网页审查签名后生成 PR 失败了，变更没生效
+        run: |
+          origin="${SITE_URL%/}"
+          token=$(curl -fsS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$(jq -rn --arg a "$origin" '$a|@uri')" | jq -r .value)
+          jq -n --arg url "$RUN_URL" --arg text "$TEXT" '{kind: "failed", url: $url, text: $text}' \
+            | curl -sS -A "rh-mcp-actions" -X POST "$origin/api/ci/notify" \
+                -H "Authorization: Bearer $token" -H "Content-Type: application/json" --data-binary @- \
+            || echo "alert not delivered"

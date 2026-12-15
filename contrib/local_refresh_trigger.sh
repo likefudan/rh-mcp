@@ -50,6 +50,28 @@ chmod 700 "${LOG_DIR}" 2>/dev/null || true
 
 say() { printf '%s  %s\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$1" >>"${LOG}"; }
 
+# A failed invocation tells the owner on Telegram, at most once per UTC day,
+# when the Keychain holds telegram-alerts-bot-token and telegram-alerts-chat-id
+# (set up from ainvest's deploy/macos/telegram-setup.sh). The token goes to
+# curl through stdin, never on a command line. Nothing is sent otherwise.
+alert_on_failure() {
+  local rc="$1" marker token chat
+  [ "${rc}" = "0" ] && return 0
+  command -v security >/dev/null 2>&1 || return 0
+  marker="${LOG_DIR}/.alerted-$(date -u +%F)"
+  [ -f "${marker}" ] && return 0
+  token="$(security find-generic-password -s telegram-alerts-bot-token -w 2>/dev/null || true)"
+  chat="$(security find-generic-password -s telegram-alerts-chat-id -w 2>/dev/null || true)"
+  [ -n "${token}" ] && [ -n "${chat}" ] || return 0
+  : >"${marker}"
+  printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "${token}" \
+    | curl -sS --max-time 10 -o /dev/null -K - \
+        --data-urlencode "chat_id=${chat}" \
+        --data-urlencode "text=rh-mcp: Mac 上的 Robinhood 工具探测今天没完成，日志在 ~/Library/Logs/rh-mcp/local-refresh-trigger.log" \
+    || say "Telegram alert not delivered"
+}
+trap 'alert_on_failure $?' EXIT
+
 # Keep the log from growing without bound; this runs daily forever.
 if [ -f "${LOG}" ] && [ "$(wc -c <"${LOG}")" -gt 262144 ]; then
   tail -c 131072 "${LOG}" >"${LOG}.trimmed" && mv "${LOG}.trimmed" "${LOG}"
@@ -123,6 +145,7 @@ work_dir="$(mktemp -d "${TMPDIR:-/tmp}/rh-mcp-observation.XXXXXX")"
 observation_branch=""
 run_finished=0
 cleanup() {
+  local rc=$?
   rm -rf "${work_dir}"
   # The ciphertext branch is only a hand-off. Once the run has finished it has
   # been read; if the run's end was never seen, the branch is left for the run
@@ -133,6 +156,7 @@ cleanup() {
   fi
   kill "${wake_pid}" 2>/dev/null || true
   wait "${wake_pid}" 2>/dev/null || true
+  alert_on_failure "${rc}"
 }
 trap cleanup EXIT
 

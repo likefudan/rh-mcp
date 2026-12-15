@@ -58,7 +58,8 @@ test("recommendations deny every new tool and pass the decision checks as they s
     { name: "get_bank_accounts", category: "read", flags: [], suggested_mutates: false },
     { name: "add_legend_drawing", category: "mutation", flags: [], suggested_mutates: true },
   );
-  b.changed.push({ name: "get_option_orders", disposition: "allowed", needs_review: true, risk: ["ALLOWED_GAINED_ORDER_ARGUMENTS: side"] });
+  b.changed.push({ name: "get_option_orders", disposition: "allowed", needs_review: true, risk: ["ALLOWED_GAINED_ORDER_ARGUMENTS: quantity"] });
+  b.changed.push({ name: "get_equity_orders", disposition: "allowed", needs_review: true, risk: ["ALLOWED_INPUT_WIDENED: side property added", "ALLOWED_READ_GAINED_FILTER_ARGUMENTS: side"] });
   b.changed.push({ name: "get_equity_quotes", disposition: "allowed", needs_review: false, risk: [] });
   const rec = recommendReview(b);
   assert.deepEqual(Object.values(rec.added).map((d) => d.disposition), ["denied", "denied", "denied", "denied"]);
@@ -67,6 +68,7 @@ test("recommendations deny every new tool and pass the decision checks as they s
   assert.equal(rec.added.add_legend_drawing.mutates, true);
   assert.equal(rec.changed_allowed.get_portfolio.action, "keep");
   assert.equal(rec.changed_allowed.get_option_orders.action, "deny");
+  assert.equal(rec.changed_allowed.get_equity_orders.action, "keep", "a read that only gained a filter stays allowed");
   assert.ok(!("get_equity_quotes" in rec.changed_allowed));
   const strip = (o, keep) => Object.fromEntries(Object.entries(o).map(([k, v]) => [k, Object.fromEntries(keep.map((f) => [f, v[f]]))]));
   const signed = {

@@ -28,6 +28,37 @@ that carries them.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-15
+
+A minor release because it changes the enforcement path (DESIGN.md §12.5), and
+this time it **relaxes** it. Not externally reviewed. The manifest is
+unchanged from 0.5.0.
+
+### Changed
+
+- Trading floor: a plain read may declare and be called with filter-like order
+  words. On 2026-12-15 Robinhood added `side` to `get_equity_orders`, to
+  filter order history. The floor refused any tool with an argument named
+  `side`, and no review can override the floor, so the owner's signed decision
+  to keep that read produced a manifest that would not load, and the read
+  would have been lost for good.
+
+  The exemption is narrow. The name must start with `get_` or `list_` and
+  contain nothing trading-shaped. Only `side`, `order_type`, `time_in_force`,
+  `market_hours` and `position_effect` are exempt. Anything that sizes, prices
+  or routes an order (`quantity`, `dollar_amount`, `limit_price`,
+  `stop_price`, `trail_*`, `legs`, `tax_lots`, `ref_id`, `allow_shorts`,
+  `destination_account`, `source_account`) is refused on every name as
+  before, including beside a filter.
+
+  What is given up: a provider tool named like a read that trades from a
+  `side` alone would no longer be stopped by the floor. It would still need
+  the owner to allow it in a review.
+- Review tooling shows such a read with `ALLOWED_READ_GAINED_FILTER_ARGUMENTS`
+  (or `ORDER_WORD_FILTER` on a new tool) instead of
+  `ALLOWED_GAINED_ORDER_ARGUMENTS`, so the page recommends keeping it while
+  still naming the word.
+
 ## [0.5.0] — 2026-12-13
 
 A minor release because it changes the enforcement path (DESIGN.md §12.5): the
@@ -1147,7 +1178,8 @@ description changed. No disposition moved.
   than during, unlike the HTTP path.
 
 <!-- manifest-automation:release-links-start -->
-[Unreleased]: https://github.com/likefudan/rh-mcp/compare/v0.4.4...HEAD
+[Unreleased]: https://github.com/likefudan/rh-mcp/compare/v0.5.0...HEAD
+[0.6.0]: https://github.com/likefudan/rh-mcp/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/likefudan/rh-mcp/compare/v0.4.4...v0.5.0
 [0.4.4]: https://github.com/likefudan/rh-mcp/compare/v0.4.3...v0.4.4
 [0.4.3]: https://github.com/likefudan/rh-mcp/compare/v0.4.2...v0.4.3

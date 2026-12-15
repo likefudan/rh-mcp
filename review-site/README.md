@@ -49,6 +49,7 @@ reviewer ──(Cloudflare Access + passkey)──▶ page: decide, sign with pa
 | Write access to the repository | dispatch `manifest-refresh.yml` with a made-up observation, which adds a fake pending review | approve it |
 | A GitHub OIDC token (10 min, minted per job) | upload (only `manifest-refresh.yml` on main) or read an approval (only the matching apply workflow or `release-tag.yml` on main) | approve |
 | Dispatch token | start the apply workflow or `release-tag.yml` | make either accept an unsigned request |
+| `LIVE_ORDER_TOKEN` (ainvest on the Mac) | publish a live-order request for the owner to look at; read decisions | approve or reject anything; a request it publishes still needs the owner's passkey, and the Mac only acts on requests it created itself |
 | The passkey together with the Access login | change tool permissions within the rules; release what is already on `main` | put code on `main`, release a commit that is not on `main`, move a tag, open a trading-shaped tool |
 
 Trading-shaped tools are refused in the page, in the Worker, by
@@ -82,6 +83,21 @@ Apps and Policies (account) and Workers Routes + DNS (zone `llmat.dev`).
 6. Open `https://trading.llmat.dev/register`, create a passkey, and add the
    printed JSON to `.github/reviewer-passkeys.json` by PR and to
    `REVIEWER_PASSKEYS`. Until then every approval is refused.
+
+## ainvest live-order approval (v1, disabled in ainvest by default)
+
+`#/orders` shows live orders that ainvest on the Mac has proposed. The owner
+approves or rejects each one with a passkey; the signed object is
+`{"format": "ainvest-live-order-approval/1", "request": <the Mac's request>,
+"decision": "approve" | "reject"}`. The Mac fetches the decision and verifies
+it itself against the request it kept and its own passkey registry, so the
+site is only a relay (see ainvest `docs/live-orders.md`).
+
+The Mac talks to `/api/mac/live-orders` with a bearer `LIVE_ORDER_TOKEN`
+(Worker secret, same value in the Mac Keychain). Access must bypass
+`/api/mac` the way it bypasses `/api/ci`; the owner's pages and
+`/api/live-orders/...` stay behind Access. Until the secret exists every Mac
+call is refused (401).
 
 ## Test
 

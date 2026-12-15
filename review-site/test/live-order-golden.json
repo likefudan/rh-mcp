@@ -1,0 +1,34 @@
+{
+ "challenge_sha256_hex": "16184fd87b4c5bb052fda5a8c839a6679b0a76c424bb0893a843059d8e9e0315",
+ "decision": "approve",
+ "request": {
+  "approval_method": "webauthn",
+  "approval_scope": "live",
+  "context": {
+   "research": "SMA 20 上穿 SMA 50 — 测试"
+  },
+  "expires_at": "2026-12-16T15:30:00.000000Z",
+  "issued_at": "2026-12-16T15:00:00.000000Z",
+  "kind": "live_order",
+  "nonce": "abababababababababababababababababababababababababababababababab",
+  "order": {
+   "currency": "USD",
+   "instrument_id": "rh_inst_aapl_xnas",
+   "limit_price": "214.5",
+   "maximum_notional": "429",
+   "order_type": "LIMIT",
+   "proposal_expires_at": "2026-12-16T20:00:00.000000Z",
+   "quantity": "2",
+   "side": "BUY",
+   "strategy": "sma_crossover",
+   "strategy_version": "1.2.0",
+   "symbol": "AAPL",
+   "time_in_force": "DAY"
+  },
+  "order_hash": "sha256:903702020f6a76e4f71d272eb0fb1e1a5afc347ae561229f9e5e48d4330d5b0a",
+  "origin": "https://trading.llmat.dev",
+  "proposal_id": "ordp_01HZYEXAMPLE0001",
+  "request_id": "a1b2c3d4e5f60718",
+  "rp_id": "trading.llmat.dev"
+ }
+}
